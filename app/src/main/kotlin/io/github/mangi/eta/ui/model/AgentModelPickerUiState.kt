@@ -1,12 +1,15 @@
 package io.github.mangi.eta.ui.model
 
 import androidx.compose.runtime.Immutable
+import io.github.mangi.eta.agent.plugin.PluginModelCatalog
 import io.github.mangi.eta.agent.subagent.SubagentActivitySnapshot
 import io.github.mangi.eta.agent.subagent.SubagentUsageSnapshot
 import io.github.mangi.eta.data.model.Model
 import io.github.mangi.eta.data.model.ProviderAuthModes
 import io.github.mangi.eta.data.model.ProviderSetting
+import io.github.mangi.eta.data.model.isUserSelectable
 import io.github.mangi.eta.data.provider.ProviderSourceRegistry
+import io.github.mangi.eta.data.repository.catalog.ImageGenModelCatalog
 import java.text.NumberFormat
 import java.util.Locale
 
@@ -27,6 +30,11 @@ internal data class AgentModelPickerUiState(
      * 选择器要把它单独列出来并指向填写 Key，而不是只列其他服务商的模型。
      */
     val selectedKeyMissing: AgentModelSetupTarget? = null,
+    /**
+     * 全部可选的服务商（已启用、有凭据、有已启用模型），不受设置里勾选的服务商限制。
+     * 模型面板据此切换服务商：默认停在当前模型所在的服务商，点别的服务商列出它的模型。
+     */
+    val availableProviderGroups: List<AgentModelProviderGroupUi> = emptyList(),
 ) {
     /** 顶栏显示的模型能否真正发送；false 时顶栏点按去补齐配置而不是弹空列表。 */
     val hasUsableModels: Boolean get() = providerGroups.isNotEmpty()
@@ -56,6 +64,7 @@ internal data class AgentModelOptionUi(
     val modelId: String,
     val displayName: String,
     val contextWindow: Int?,
+    val isImageGeneration: Boolean = false,
 )
 
 @Immutable
@@ -121,43 +130,61 @@ internal data class AgentContextUsageUi(
 
 internal object AgentModelPickerProjector {
     /** 服务商更新时准备一次；模型选择只读取已排序的选项，不重建整张目录。 */
-    fun prepare(providers: List<ProviderSetting>): AgentModelPickerCatalog = AgentModelPickerCatalog(providers)
+    fun prepare(
+        providers: List<ProviderSetting>,
+        includeImageModels: Boolean = false,
+    ): AgentModelPickerCatalog = AgentModelPickerCatalog(providers, includeImageModels)
 
     /**
      * [visibleProviderId] 是设置里“模型服务商”勾选的服务商：它可用（已启用、有凭据、有已启用模型）时，
-     * 选择器只列它的模型，其他服务商要在设置里改选后才出现；它不可用或没有勾选时列出全部可用服务商，
-     * 选择器不会因此变空。
+     * providerGroups 只列它的模型；否则列出全部可用服务商。对话和默认模型面板还可通过
+     * availableProviderGroups 预览其他服务商，选定模型后再切换。
      */
     fun project(
         providers: List<ProviderSetting>,
         selectedProviderId: String?,
         selectedModelId: String?,
         visibleProviderId: String? = selectedProviderId,
-    ): AgentModelPickerUiState = prepare(providers).project(selectedProviderId, selectedModelId, visibleProviderId)
+        includeImageModels: Boolean = false,
+    ): AgentModelPickerUiState = prepare(providers, includeImageModels)
+        .project(selectedProviderId, selectedModelId, visibleProviderId)
 }
 
-internal class AgentModelPickerCatalog(providers: List<ProviderSetting>) {
+internal class AgentModelPickerCatalog(
+    providers: List<ProviderSetting>,
+    includeImageModels: Boolean = false,
+) {
     private val enabledProviders = providers
         .asSequence()
         .filter(ProviderSetting::isEnabled)
-        .filter { it.authMode == ProviderAuthModes.API_KEY || ProviderAuthModes.isOAuth(it.authMode) }
+        .filter {
+            it.authMode == ProviderAuthModes.API_KEY || ProviderAuthModes.isOAuth(it.authMode) ||
+                it.authMode == PluginModelCatalog.AUTH_MODE
+        }
         .sortedBy(ProviderSetting::sortOrder)
         .map { provider ->
-            val sourceType = ProviderSourceRegistry.resolve(provider)
-            val models = provider.models.filter { it.isEnabled }
+            val sourceType = if (provider.authMode == PluginModelCatalog.AUTH_MODE) {
+                provider.sourceType
+            } else {
+                ProviderSourceRegistry.resolve(provider)
+            }
+            val models = provider.models.filter {
+                it.isEnabled && it.isUserSelectable && (includeImageModels || !ImageGenModelCatalog.isImageCapable(it))
+            }
             val options = models.map { model -> provider.toOption(model, sourceType) }
             val optionsById = buildMap {
                 options.forEach { option -> putIfAbsent(option.id, option) }
             }
             val orderedOptions = models.zip(options).sortedBy { it.first.sortOrder }.map { it.second }
+            val missingKey = provider.authMode == ProviderAuthModes.API_KEY && provider.apiKey.isBlank()
             PreparedProvider(
                 id = provider.id,
                 name = provider.name,
-                missingKey = provider.authMode == ProviderAuthModes.API_KEY && provider.apiKey.isBlank(),
+                missingKey = missingKey,
                 optionsById = optionsById,
                 firstOption = orderedOptions.firstOrNull(),
                 group = orderedOptions.takeIf {
-                    it.isNotEmpty() && (ProviderAuthModes.isOAuth(provider.authMode) || provider.apiKey.isNotBlank())
+                    it.isNotEmpty() && !missingKey
                 }?.let { AgentModelProviderGroupUi(provider.id, provider.name, sourceType, it) },
             )
         }
@@ -171,17 +198,23 @@ internal class AgentModelPickerCatalog(providers: List<ProviderSetting>) {
         }
     }
     private val readyGroups = enabledProviders.mapNotNull { it.group }
+    private val pluginProviders = providers.filter { it.authMode == PluginModelCatalog.AUTH_MODE }.map { it.id }.toSet()
+    private val regularGroups = readyGroups.filterNot { it.providerId in pluginProviders }
     private val groupsByProviderId = readyGroups.groupBy { it.providerId }
 
     fun project(
         selectedProviderId: String?,
         selectedModelId: String?,
         visibleProviderId: String? = selectedProviderId,
+        includePluginModels: Boolean = true,
     ): AgentModelPickerUiState {
         val selectedProvider = providersById[selectedProviderId]
-        val selectedModel = selectedProvider?.optionsById?.get(selectedModelId) ?: firstOptionsById[selectedModelId]
-        val groups = groupsByProviderId[visibleProviderId] ?: readyGroups
-        val pendingKeyProvider = if (readyGroups.isEmpty()) {
+        val selectedModel = (selectedProvider?.optionsById?.get(selectedModelId) ?: firstOptionsById[selectedModelId])
+            ?.takeIf { includePluginModels || it.providerId !in pluginProviders }
+        val available = if (includePluginModels) readyGroups else regularGroups
+        val groups = groupsByProviderId[visibleProviderId]
+            ?.takeIf { includePluginModels || visibleProviderId !in pluginProviders } ?: available
+        val pendingKeyProvider = if (available.isEmpty()) {
             pendingKeyTarget(enabledProviders, selectedProvider, selectedModel)
         } else {
             null
@@ -198,6 +231,7 @@ internal class AgentModelPickerCatalog(providers: List<ProviderSetting>) {
             selectedModel = selectedModel,
             pendingKeyProvider = pendingKeyProvider,
             selectedKeyMissing = selectedKeyMissing,
+            availableProviderGroups = available,
         )
     }
 
@@ -225,6 +259,7 @@ internal class AgentModelPickerCatalog(providers: List<ProviderSetting>) {
             modelId = model.modelId,
             displayName = model.displayName.ifBlank { model.modelId },
             contextWindow = model.effectiveContextWindow,
+            isImageGeneration = ImageGenModelCatalog.isImageCapable(model),
         )
 
     private data class PreparedProvider(
@@ -326,7 +361,7 @@ internal class AgentContextUsageProjector(
     }
 }
 
-private fun latestContextTokens(messages: List<AgentChatMessageUi>): Int? {
+internal fun latestContextTokens(messages: List<AgentChatMessageUi>): Int? {
     for (message in messages.asReversed()) {
         when (message) {
             is AgentMessageUi -> message.usage?.contextTokens?.let { return it }

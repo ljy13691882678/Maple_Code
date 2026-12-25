@@ -1,14 +1,18 @@
 package io.github.mangi.eta.agent.model.provider
 
+import io.github.mangi.eta.agent.plugin.PluginModelCatalog
+import io.github.mangi.eta.agent.plugin.PluginStore
 import io.github.mangi.eta.R
 import io.github.mangi.eta.agent.runtime.ipc.AgentEvent
 import io.github.mangi.eta.agent.runtime.AgentRunController
 import io.github.mangi.eta.agent.memory.AgentMemoryContext
 import io.github.mangi.eta.agent.skill.SkillContext
+import io.github.mangi.eta.agent.skill.SkillReferenceProjection
 import io.github.mangi.eta.agent.lore.ContextExtensionsRunContext
 import io.github.mangi.eta.agent.roleplay.RoleplayRunContext
 import io.github.mangi.eta.config.Prefs
 import io.github.mangi.eta.core.AppStrings
+import io.github.mangi.eta.core.AgentLogger
 import io.github.mangi.eta.agent.tool.AgentToolCapabilities
 import io.github.mangi.eta.agent.tool.AgentToolRequirements
 import io.github.mangi.eta.data.model.AnthropicProviderSetting
@@ -27,6 +31,8 @@ import io.github.mangi.eta.data.provider.ProviderSourceRegistry
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import io.github.mangi.eta.agent.terminal.TerminalExecutionContext
+import io.github.mangi.eta.agent.terminal.linux.CustomLinuxTool
+import io.github.mangi.eta.agent.terminal.linux.CustomLinuxTools
 import org.json.JSONArray
 import org.json.JSONObject
 import io.github.mangi.eta.agent.model.AgentContextSnapshot
@@ -35,6 +41,10 @@ import io.github.mangi.eta.agent.model.AgentGoalContinuation
 import io.github.mangi.eta.agent.model.AgentConversationCodec
 import io.github.mangi.eta.agent.model.AgentLoop
 import io.github.mangi.eta.agent.model.AgentPromptBuilder
+import io.github.mangi.eta.agent.model.AgentToolDiscovery
+import io.github.mangi.eta.agent.phone.MapleDiveGuidance
+import io.github.mangi.eta.agent.phone.MapleDivePlan
+import io.github.mangi.eta.agent.model.AgentWorkGuidance
 import io.github.mangi.eta.agent.model.AgentToolBatchRecovery
 import io.github.mangi.eta.agent.model.AssistantScreenContextProjection
 import io.github.mangi.eta.agent.model.catalog.AgentToolCatalog
@@ -114,6 +124,9 @@ internal object AgentModelClient {
         provider: AgentProviderClient = ProviderClientFactory.getClient(config),
         runController: AgentRunController = AgentRunController(),
         skillContext: SkillContext = SkillContext.EMPTY,
+        skillReferences: SkillReferenceProjection? = null,
+        pluginContext: io.github.mangi.eta.agent.plugin.PluginRunContext? = null,
+        mcpReferences: io.github.mangi.eta.agent.mcp.McpReferenceProjection? = null,
         memoryContext: AgentMemoryContext = AgentMemoryContext.DISABLED,
         additionalTools: JSONArray = JSONArray(),
         executionContext: TerminalExecutionContext? = null,
@@ -128,6 +141,8 @@ internal object AgentModelClient {
         rewriteReply: Boolean = false,
         assistantScreenContext: String = "",
         extraSystemContext: String = "",
+        mapleDive: Boolean = false,
+        logger: AgentLogger? = null,
         toolFilter: ((JSONArray) -> JSONArray)? = null,
         goalContinuation: AgentGoalContinuation? = null,
         backgroundWork: AgentBackgroundWork? = null,
@@ -136,52 +151,27 @@ internal object AgentModelClient {
         onEvent: (AgentEvent) -> Unit = {}
     ): ModelResponse.Text {
         config.validate()
-        // 记忆自动更新开启时，提示 Agent 在结束前把值得长期保留的信息写入记忆。
-        val runExtraContext = MemoryAutoUpdatePrompt.extend(
-            extraSystemContext,
-            enabled = memoryContext.enabled && roleplayContext == null && !compactOnly && !rewriteReply &&
-                io.github.mangi.eta.config.Prefs.memoryAutoUpdateEnabled(),
-        )
-        val initialCapabilities = capabilitiesProvider()
-        val messages = AgentPromptBuilder.buildInitialMessages(
-            config,
-            prompt,
-            images,
-            history,
-            skillContext,
-            memoryContext,
-            rootAvailable = initialCapabilities.rootAvailable,
-            roleplayContext = roleplayContext,
-            executionContext = executionContext,
-            extraSystemContext = runExtraContext,
-        )
-        if (rewriteReply) {
-            messages.put(messages.length() - 1, AgentConversationCodec.userTextMessage(
-                "请只改写下面这条角色回复，保持已有事实与实际工具结果，以当前角色设定改善表达。" +
-                    "这不是重新执行任务；不得调用任何工具、重读设备、更新记忆或编造缺失证据。只输出替代正文。\n" +
-                    "<reply_to_rewrite>\n$prompt\n</reply_to_rewrite>",
-            ))
-        } else if (!compactOnly) {
-            messages.getJSONObject(messages.length() - 1).put("_eta_message_id", initialUserMessageId)
-            AssistantScreenContextProjection.attach(messages.getJSONObject(messages.length() - 1), assistantScreenContext)
+        val dive = mapleDive && !compactOnly && !rewriteReply
+        fun currentCapabilities(): AgentToolCapabilities {
+            val current = capabilitiesProvider()
+            return if (dive && !current.mapleDive) current.copy(mapleDive = true, phoneControlEnabled = true) else current
         }
-        if (!compactOnly && config.providerType == ProviderTypes.GEMINI) {
-            GeminiEphemeralState.markRunStart(messages.getJSONObject(messages.length() - 1))
-        }
-        if (compactOnly) messages.remove(messages.length() - 1)
-        val transcript = JSONArray()
-        // 旧 history 中的无效消息可能在组装时被跳过，系统边界不能由 history 条数倒推。
-        val systemCount = AgentPromptBuilder.buildSystemMessages(
-            config,
-            skillContext,
-            memoryContext,
-            initialCapabilities.rootAvailable,
-            roleplayContext,
-            executionContext,
-            runExtraContext,
-        ).length()
+        // 缓存仅属于本次运行。动态过滤器仍逐轮执行，实际工具权限仍在调用前复核。
+        var catalogCapabilities: AgentToolCapabilities? = null
+        var catalogDisabledTools = emptySet<String>()
+        var catalogCustomTools = emptyList<CustomLinuxTool>()
+        var cachedCatalog: JSONArray? = null
         fun toolsFor(capabilities: AgentToolCapabilities): JSONArray {
             if (rewriteReply) return JSONArray()
+            val disabledTools = Prefs.disabledTools()
+            val customTools = if (config.terminalTools && Prefs.isToolEnabledInSet("terminal", disabledTools)) {
+                CustomLinuxTools.current()
+            } else emptyList()
+            if (toolFilter == null && catalogCapabilities == capabilities &&
+                catalogDisabledTools == disabledTools && catalogCustomTools == customTools
+            ) {
+                cachedCatalog?.let { return it }
+            }
             val tools = AgentToolCatalog.build(
                 terminalTools = config.terminalTools,
                 browserTools = config.browserTools,
@@ -194,53 +184,109 @@ internal object AgentModelClient {
                 memoryWritable = roleplayContext == null,
                 capabilities = capabilities,
                 localWebSearch = !config.usesHostedWebSearch,
-                disabledTools = Prefs.disabledTools(),
+                disabledTools = disabledTools,
+                customLinuxTools = customTools,
             )
             for (index in 0 until additionalTools.length()) {
-                tools.put(additionalTools.opt(index))
+                val tool = additionalTools.optJSONObject(index) ?: continue
+                val name = toolName(tool).orEmpty()
+                val unavailable = capabilities.unavailableCode(name)
+                if (unavailable != "PHONE_CONTROL_OFF" && unavailable != "ACCESSIBILITY_UNAVAILABLE") tools.put(tool)
             }
-            return toolFilter?.invoke(tools) ?: tools
+            if (toolFilter != null) {
+                val filtered = toolFilter.invoke(tools)
+                return if (dive) MapleDiveGuidance.projectTools(filtered, capabilities.artseek) else filtered
+            }
+            if (dive) MapleDiveGuidance.projectTools(tools, capabilities.artseek)
+            catalogCapabilities = capabilities
+            catalogDisabledTools = disabledTools
+            catalogCustomTools = customTools
+            cachedCatalog = tools
+            return tools
         }
+        val initialCapabilities = currentCapabilities()
         val tools = toolsFor(initialCapabilities)
+        val mcp = mcpReferences?.takeUnless { rewriteReply || compactOnly }
+        val discoveryTask = prompt + mcp?.requestedTools(prompt).orEmpty().joinToString(" ", prefix = " ") { "[tool:$it]" }
+        val discovery = AgentToolDiscovery(tools, history, discoveryTask,
+            directTools = if (dive) MapleDiveGuidance.directTools else AgentToolDiscovery.coreNames,
+        ) { selected ->
+            AgentWorkGuidance.forDiscoveredTools(config, selected, capabilitiesProvider().rootAvailable, executionContext)
+        }
+        val initialVisibleTools = discovery.update(tools)
+        val references = skillReferences?.takeIf {
+            !rewriteReply && !compactOnly && "skills_read" in toolNames(initialVisibleTools)
+        }
+        val autoUpdateMemory = memoryContext.enabled && roleplayContext == null && !compactOnly && !rewriteReply &&
+            Prefs.memoryAutoUpdateEnabled()
+        fun systemMessages(capabilities: AgentToolCapabilities, names: Set<String>) = AgentPromptBuilder.buildSystemMessages(
+            config, skillContext, memoryContext, capabilities.rootAvailable, names, roleplayContext, executionContext,
+            extraSystemContext, rewriteReply = rewriteReply, autoUpdateMemory = autoUpdateMemory,
+            dynamicTools = true,
+            phoneControlEnabled = capabilities.phoneControlEnabled,
+            mapleDive = dive,
+            artseek = capabilities.artseek,
+        )
+        var publishedNames = toolNames(tools)
+        var activeNames = publishedNames
+        val messages = systemMessages(initialCapabilities, toolNames(initialVisibleTools))
+        // 旧 history 中的无效消息可能被跳过，追加前直接记录边界，不再重复构建系统提示。
+        val systemCount = messages.length()
+        AgentPromptBuilder.appendConversation(messages, prompt, images, history)
+        if (rewriteReply) {
+            messages.put(messages.length() - 1, AgentConversationCodec.userTextMessage(
+                "请只改写下面这条角色回复，保持已有事实与实际工具结果，以当前角色设定改善表达。" +
+                    "这不是重新执行任务；不得调用任何工具、重读设备、更新记忆或编造缺失证据。只输出替代正文。\n" +
+                    "<reply_to_rewrite>\n$prompt\n</reply_to_rewrite>",
+            ))
+        } else if (!compactOnly) {
+            messages.getJSONObject(messages.length() - 1).put("_eta_message_id", initialUserMessageId)
+            references?.bind(initialUserMessageId, prompt)
+            mcp?.bind(initialUserMessageId, prompt)
+            AssistantScreenContextProjection.attach(messages.getJSONObject(messages.length() - 1), assistantScreenContext)
+        }
+        if (!compactOnly && config.providerType == ProviderTypes.GEMINI) {
+            GeminiEphemeralState.markRunStart(messages.getJSONObject(messages.length() - 1))
+        }
+        if (compactOnly) messages.remove(messages.length() - 1)
+        val transcript = JSONArray()
         onEvent(
             AgentEvent.RunStarted(
                 initialImages = images.size,
                 initialImageBytes = images.sumOf { it.bytes },
-                toolCount = tools.length(),
+                toolCount = initialVisibleTools.length(),
                 terminalTools = config.terminalTools
             )
         )
         // 工具目录与系统提示都是请求前缀，按轮重算会让一次瞬时状态抖动废掉整段缓存。
-        // Root 授权真正变化时整体重建；其余能力只增不减：短暂不可用的工具仍保留，执行时自行报告错误码。
+        // Root 授权或手机操控开关真正变化时整体重建；其余能力只增不减，执行时再核对。
         var promptRootAvailable = initialCapabilities.rootAvailable
+        var promptPhoneControlEnabled = initialCapabilities.phoneControlEnabled
         var publishedTools = tools
+        var comparedTools = tools
         fun toolsForRound(): JSONArray {
-            val capabilities = capabilitiesProvider()
-            if (capabilities.rootAvailable != promptRootAvailable) {
-                val systemMessages = AgentPromptBuilder.buildSystemMessages(
-                    config,
-                    skillContext,
-                    memoryContext,
-                    capabilities.rootAvailable,
-                    roleplayContext,
-                    executionContext,
-                    runExtraContext,
-                )
-                for (index in 0 until systemMessages.length()) {
-                    messages.put(index, systemMessages.getJSONObject(index))
-                }
-                promptRootAvailable = capabilities.rootAvailable
-                publishedTools = toolsFor(capabilities)
-                return publishedTools
+            val capabilities = currentCapabilities()
+            val fresh = toolsFor(capabilities)
+            if (toolFilter == null && fresh === comparedTools) return discovery.update(publishedTools)
+            comparedTools = fresh
+            activeNames = toolNames(fresh)
+            publishedTools = if (dive || capabilities.rootAvailable != promptRootAvailable ||
+                capabilities.phoneControlEnabled != promptPhoneControlEnabled
+            ) {
+                fresh
+            } else {
+                val added = (0 until fresh.length()).map(fresh::getJSONObject).filter { toolName(it) !in publishedNames }
+                if (added.isEmpty()) return discovery.update(publishedTools)
+                JSONArray(publishedTools.toString()).also { merged -> added.forEach(merged::put) }
             }
-            val published = toolNames(publishedTools)
-            val added = toolsFor(capabilities).let { fresh ->
-                (0 until fresh.length()).map(fresh::getJSONObject).filter { toolName(it) !in published }
-            }
-            if (added.isNotEmpty()) {
-                publishedTools = JSONArray(publishedTools.toString()).also { merged -> added.forEach(merged::put) }
-            }
-            return publishedTools
+            promptRootAvailable = capabilities.rootAvailable
+            promptPhoneControlEnabled = capabilities.phoneControlEnabled
+            publishedNames = toolNames(publishedTools)
+            val visible = discovery.update(publishedTools)
+            val prefix = systemMessages(capabilities, toolNames(visible))
+            check(prefix.length() == systemCount)
+            for (index in 0 until systemCount) messages.put(index, prefix.getJSONObject(index))
+            return visible
         }
         val loop = AgentLoop(
             transcript = transcript,
@@ -251,19 +297,43 @@ internal object AgentModelClient {
             sessionId = sessionId,
             config = config,
             messages = messages,
-            tools = tools,
+            tools = initialVisibleTools,
             provider = provider,
-            // 目录在运行内只增不减，可见不再等于可用：执行前用同一规则复核，
+            // 目录可能保留短暂失效的能力，可见不等于可用：执行前用同一规则复核，
             // 中途失去的能力返回与目录过滤一致的错误码，而不是让底层接口给出含糊的失败。
             toolExecutor = AgentModelClient.ToolExecutor { call ->
-                val unavailable = AgentToolRequirements.find(call.name)
-                    ?.let { capabilitiesProvider().unavailableCode(call.name) }
-                if (unavailable == null) {
-                    toolExecutor.execute(call)
+                val disabled = Prefs.disabledTools()
+                if (call.name == AgentToolDiscovery.SEARCH) {
+                    val current = currentCapabilities()
+                    return@ToolExecutor discovery.search(call.argumentsJson) { name ->
+                        val unavailable = current.unavailableCode(name)
+                        name in activeNames && Prefs.isToolEnabledInSet(name, disabled) &&
+                            (unavailable == null || unavailable == "UNKNOWN_TOOL")
+                    }
+                }
+                if (!Prefs.isToolEnabledInSet(call.name, disabled)) {
+                    return@ToolExecutor ToolResult(JSONObject().put("ok", false).put("code", "TOOL_DISABLED")
+                        .put("message", "该工具已关闭，本次未执行").toString())
+                }
+                val unavailable = if (AgentToolRequirements.find(call.name) != null || call.name == "android_shell") {
+                    currentCapabilities().unavailableCode(call.name).takeUnless { it == "UNKNOWN_TOOL" }
+                } else null
+                if (unavailable == null && call.name !in activeNames) {
+                    ToolResult(JSONObject().put("ok", false).put("code", "TOOL_NOT_AVAILABLE")
+                        .put("message", "该工具当前不可用，本次未执行").toString())
+                } else if (unavailable == null) {
+                    if (dive && call.name == MapleDivePlan.NAME) {
+                        toolExecutor.execute(call.copy(planLaunchAvailable = "launch_app" in activeNames &&
+                            Prefs.isToolEnabledInSet("launch_app", disabled)))
+                    } else toolExecutor.execute(call)
                 } else {
                     ToolResult(
                         JSONObject().put("ok", false).put("code", unavailable)
-                            .put("message", "该工具当前不可用（$unavailable），本次未执行").toString(),
+                            .put("message", if (dive && unavailable == "ACCESSIBILITY_UNAVAILABLE") {
+                                AppStrings.get(R.string.maple_dive_accessibility_required, "无障碍服务未连接，请在系统设置中开启。")
+                            } else if (unavailable == "PHONE_CONTROL_OFF") {
+                                AppStrings.get(R.string.maple_phone_mode_need_switch, "手机操控未开启。打开后才会执行屏幕操作。")
+                            } else "该工具当前不可用（$unavailable），本次未执行").toString(),
                     )
                 }
             },
@@ -273,10 +343,17 @@ internal object AgentModelClient {
             purpose = if (rewriteReply) ProviderRequestPurpose.REPLY_REWRITE else ProviderRequestPurpose.CHAT,
             roleplayContext = roleplayContext,
             extensionContext = extensionContext,
+            skillReferences = references,
+            pluginContext = pluginContext.takeUnless { rewriteReply || compactOnly },
+            mcpReferences = mcp,
             initialSupplementIndex = initialSupplementIndex,
             toolsForRound = ::toolsForRound,
+            executionToolNames = discovery::executionNames,
+            resolveToolCall = discovery::resolve,
             goalContinuation = goalContinuation.takeUnless { rewriteReply || compactOnly },
             backgroundWork = backgroundWork.takeUnless { rewriteReply || compactOnly },
+            mapleDive = dive,
+            logger = logger,
         )
         val result = try {
             if (compactOnly) loop.compactOnly() else loop.run()
@@ -294,6 +371,7 @@ internal object AgentModelClient {
         }
         return ModelResponse.Text(
             content = result.content,
+            showCaption = result.showCaption,
             contextSnapshot = if (rewriteReply) null else loop.contextSnapshot(),
             reasoningContent = result.reasoningContent,
             transcript = AgentConversationCodec.transcript(
@@ -310,10 +388,14 @@ internal object AgentModelClient {
         (0 until tools.length()).mapNotNullTo(mutableSetOf()) { toolName(tools.getJSONObject(it)) }
 
     private fun ModelConfig.validate() {
-        require(baseUrl.isNotBlank()) {
+        require(authMode == PluginModelCatalog.AUTH_MODE || baseUrl.isNotBlank()) {
             AppStrings.get(R.string.model_err_base_url_required, "请先配置 API 地址")
         }
         when {
+            authMode == PluginModelCatalog.AUTH_MODE -> require(
+                apiKey.isEmpty() && baseUrl.isEmpty() &&
+                    PluginModelCatalog.route(PluginStore.installed.value, providerId, model) != null
+            ) { AppStrings.get(R.string.maple_plugin_store_stale, "The plugin is no longer available.") }
             authMode == ProviderAuthModes.API_KEY -> require(apiKey.isNotBlank()) {
                 AppStrings.get(R.string.model_err_api_key_required, "请先配置 API Key")
             }
@@ -410,6 +492,8 @@ internal object AgentModelClient {
         val authMode: String = ProviderAuthModes.API_KEY,
         /** 本轮按 Ultra 编排：最高思考强度、开放子代理委派，并在系统上下文追加编排指引。 */
         val ultraMode: Boolean = false,
+        val isImageGeneration: Boolean = false,
+        val supportsImageInput: Boolean = false,
     ) {
         val usesHostedWebSearch: Boolean
             get() = hostedWebSearchEnabled && when (providerType) {
@@ -443,6 +527,7 @@ internal object AgentModelClient {
         val summaryThroughUserTurn: Int = 0,
         val messageId: String = "",
         val compactionArchiveId: String = "",
+        val directImageGeneration: Boolean = false,
     )
 
     fun interface ToolExecutor {
@@ -454,6 +539,14 @@ internal object AgentModelClient {
         val name: String,
         val argumentsJson: String,
         val round: Int = 1,
+        /** 仅供本地计划校验，非模型参数；保留完整观察而不请求模型专用的布局补充。 */
+        val planObservation: Boolean = false,
+        /** 当前流内完整参数的纯解析结果；不序列化、不持久化。 */
+        val preparedPlan: MapleDivePlan.Prepared? = null,
+        /** 仅执行端按本轮工具目录赋值；模型参数无权启用启动入口。 */
+        val planLaunchAvailable: Boolean = false,
+        /** 计划需要下一轮推理时，只在最后一个写操作同时采集画面。 */
+        val planFeedback: Boolean = false,
     )
 
     data class ToolResult(
@@ -465,6 +558,11 @@ internal object AgentModelClient {
          */
         val sensitive: Boolean = false,
         val command: String? = null,
+        val isError: Boolean = false,
+        /** 仅供第一方界面回放的声明式快照，不进入模型协议。 */
+        val presentationJson: String? = null,
+        /** 仅由本地计划或主屏前台窗口核验后生成，不从工具返回的 JSON 中解析。 */
+        val verifiedPlanReply: String? = null,
     )
 
     /** 图片引用：入口侧可为本地 URI/路径，进入模型协议前必须解析为远程 URL 或 data URL。 */
@@ -485,6 +583,7 @@ internal object AgentModelClient {
             val reasoningContent: String = "",
             val transcript: List<ConversationMessage> = emptyList(),
             val contextSnapshot: AgentContextSnapshot? = null,
+            val showCaption: Boolean = true,
         ) : ModelResponse
     }
 
@@ -495,4 +594,4 @@ internal class AgentModelExecutionException(
     val reasoningContent: String,
     val transcript: List<AgentModelClient.ConversationMessage>,
     val contextSnapshot: AgentContextSnapshot? = null,
-) : RuntimeException(cause.message ?: cause.javaClass.simpleName, cause)
+) : RuntimeException((cause as? AgentModelFailure)?.displayMessage ?: cause.message ?: cause.javaClass.simpleName, cause)

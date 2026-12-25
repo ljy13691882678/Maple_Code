@@ -1,5 +1,6 @@
 package io.github.mangi.eta.ui.components.pane
 
+import io.github.mangi.eta.ui.components.MapleIcons
 import android.content.ClipData
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -31,6 +32,8 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Extension
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.mangi.eta.data.repository.ConversationGroup
 import io.github.mangi.eta.data.repository.ConversationGroupRepository
@@ -82,6 +85,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.mangi.eta.R
 import io.github.mangi.eta.ui.components.maple.rememberMapleHaptics
+import io.github.mangi.eta.ui.components.plugin.PluginDrawerFeedStatus
+import io.github.mangi.eta.ui.components.plugin.PluginDrawerFeeds
+import io.github.mangi.eta.ui.components.plugin.PluginDrawerSessionBadge
+import io.github.mangi.eta.ui.components.plugin.PluginDrawerShortcuts
+import io.github.mangi.eta.ui.components.plugin.PluginSessionActionHost
+import io.github.mangi.eta.ui.components.plugin.pluginLabel
+import io.github.mangi.eta.ui.components.plugin.pluginTargetIcon
+import io.github.mangi.eta.ui.components.plugin.rememberPluginDrawerFeeds
 import kotlinx.coroutines.launch
 import io.github.mangi.eta.ui.model.ConversationPaneUiState
 import io.github.mangi.eta.ui.model.ConversationSummaryUi
@@ -94,26 +105,11 @@ import top.yukonga.miuix.kmp.blur.Backdrop
 import top.yukonga.miuix.kmp.glass.GlassPopup
 import top.yukonga.miuix.kmp.glass.GlassPopupDefaults
 import top.yukonga.miuix.kmp.glass.GlassPopupItem
+import top.yukonga.miuix.kmp.glass.GlassPopupSizing
 import top.yukonga.miuix.kmp.glass.GlassTransformPopup
 import top.yukonga.miuix.kmp.glass.glassPopupAnchor
 import top.yukonga.miuix.kmp.glass.glassPopupAnchorContent
 import top.yukonga.miuix.kmp.glass.rememberGlassPopupAnchor
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.glass.BookOutline
-import top.yukonga.miuix.kmp.icon.glass.ChevronForward
-import top.yukonga.miuix.kmp.icon.glass.ClockOutline
-import top.yukonga.miuix.kmp.icon.glass.Contacts
-import top.yukonga.miuix.kmp.icon.glass.Copy
-import top.yukonga.miuix.kmp.icon.glass.Delete
-import top.yukonga.miuix.kmp.icon.glass.Download
-import top.yukonga.miuix.kmp.icon.glass.Edit
-import top.yukonga.miuix.kmp.icon.glass.FolderOutline
-import top.yukonga.miuix.kmp.icon.glass.GridView
-import top.yukonga.miuix.kmp.icon.glass.Link
-import top.yukonga.miuix.kmp.icon.glass.More
-import top.yukonga.miuix.kmp.icon.glass.Pin
-import top.yukonga.miuix.kmp.icon.glass.Processor
-import top.yukonga.miuix.kmp.icon.glass.Search
 import top.yukonga.miuix.kmp.squircle.squircleSurface
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.overScrollVertical
@@ -184,6 +180,7 @@ internal fun ConversationPanePanel(
     val query = state.searchQuery.trim()
     val isSearching = query.isNotBlank()
     val groupsState by ConversationGroupRepository.state.collectAsStateWithLifecycle()
+    val pluginFeeds = rememberPluginDrawerFeeds(isRevealed)
     val groupFilter = groupsState.filter
     val visibleConversations = remember(state.conversations, groupFilter, groupsState.assignments) {
         if (groupFilter == null) state.conversations
@@ -194,14 +191,14 @@ internal fun ConversationPanePanel(
     var movingConversationId by remember { mutableStateOf<String?>(null) }
     val containerColor = conversationPaneContainerColor()
     // 侧栏根节点与列表容器各铺一层 containerColor；主题壁纸下它们半透明，取样底图也叠上这两层，
-    // 顶栏、底栏和按钮玻璃模糊出的颜色才与侧栏露出的背景一致。壁纸按侧栏展开时的位置对齐。
+    // 顶栏、底栏和按钮玻璃模糊出的颜色才与侧栏露出的背景一致。侧栏在静止的壁纸上滑动，
+    // 取样层按侧栏提供的平移量逐帧重录（LocalGlassSourceShift），壁纸始终按当前位置对齐。
     val paneVeil = remember(containerColor) { containerColor.compositeOver(containerColor) }
     val paneBackdrop = rememberGlassBackdrop(
         containerColor = containerColor,
-        alignToPageStart = true,
         wallpaperVeil = paneVeil,
     )
-    // 侧栏里的玻璃与取样内容一起随侧栏移动，开合过程中不逐帧重画模糊。
+    // 侧栏里的玻璃与取样内容一起随侧栏移动，开合过程中玻璃自身不逐帧重画，跟着重录的取样层更新。
     val paneGlass = rememberRigidMotionBackdrop(paneBackdrop)
     val barInsets = remember { PaneBarInsets() }
     val keyboard = LocalSoftwareKeyboardController.current
@@ -290,14 +287,18 @@ internal fun ConversationPanePanel(
                         ) {
                             if (!isSearching) {
                                 item(key = "pane_workbench", contentType = ConversationPaneContentType.Workbench) {
-                                    PaneWorkbenchSection(
-                                        activeModelLabel = activeModelLabel,
-                                        onOpenModelProviders = onOpenModelProviders,
-                                        onOpenCharacters = onOpenCharacters,
-                                        onOpenTools = onOpenTools,
-                                        onOpenSkills = onOpenSkills,
-                                        onOpenScheduledTasks = onOpenScheduledTasks,
-                                    )
+                                    Column {
+                                        PaneWorkbenchSection(
+                                            activeModelLabel = activeModelLabel,
+                                            onOpenModelProviders = onOpenModelProviders,
+                                            onOpenCharacters = onOpenCharacters,
+                                            onOpenTools = onOpenTools,
+                                            onOpenSkills = onOpenSkills,
+                                            onOpenScheduledTasks = onOpenScheduledTasks,
+                                        )
+                                        PluginDrawerShortcuts()
+                                        PluginDrawerFeedStatus(pluginFeeds)
+                                    }
                                 }
                             }
 
@@ -337,6 +338,7 @@ internal fun ConversationPanePanel(
                                             conversation = conversation,
                                             selected = conversation.id == state.selectedConversationId,
                                             backdrop = paneGlass,
+                                            pluginFeeds = pluginFeeds,
                                             onClick = { onConversationSelected(conversation.id) },
                                             onTogglePin = { onConversationTogglePin(conversation) },
                                             onRename = { onConversationRename(conversation) },
@@ -423,28 +425,28 @@ private fun PaneWorkbenchSection(
         ?: stringResource(R.string.conversation_model_unconfigured)
     val entries = listOf(
         WorkbenchEntry(
-            icon = MiuixIcons.Glass.Processor,
+            icon = MapleIcons.Processor,
             title = stringResource(R.string.conversation_dock_models),
             trailingValue = modelSummary,
             onClick = onOpenModelProviders,
         ),
         WorkbenchEntry(
-            icon = MiuixIcons.Glass.Contacts,
+            icon = MapleIcons.Contacts,
             title = stringResource(R.string.conversation_dock_characters),
             onClick = onOpenCharacters,
         ),
         WorkbenchEntry(
-            icon = MiuixIcons.Glass.GridView,
+            icon = MapleIcons.GridView,
             title = stringResource(R.string.route_tools),
             onClick = onOpenTools,
         ),
         WorkbenchEntry(
-            icon = MiuixIcons.Glass.BookOutline,
+            icon = MapleIcons.BookOutline,
             title = stringResource(R.string.route_skills),
             onClick = onOpenSkills,
         ),
         WorkbenchEntry(
-            icon = MiuixIcons.Glass.ClockOutline,
+            icon = MapleIcons.ClockOutline,
             title = stringResource(R.string.route_scheduled_tasks),
             onClick = onOpenScheduledTasks,
         ),
@@ -608,7 +610,7 @@ private fun WorkbenchRow(entry: WorkbenchEntry) {
             )
         }
         Icon(
-            imageVector = MiuixIcons.Glass.ChevronForward,
+            imageVector = MapleIcons.ChevronForward,
             contentDescription = null,
             modifier = Modifier
                 .padding(start = 4.dp)
@@ -656,6 +658,7 @@ private fun ConversationHistoryRow(
     conversation: ConversationSummaryUi,
     selected: Boolean,
     backdrop: Backdrop?,
+    pluginFeeds: PluginDrawerFeeds,
     onClick: () -> Unit,
     onTogglePin: () -> Unit,
     onRename: () -> Unit,
@@ -805,6 +808,7 @@ private fun ConversationHistoryRow(
                 }
             }
 
+            PluginDrawerSessionBadge(sessionId = conversation.id, feeds = pluginFeeds)
             if (conversation.isActiveRun) {
                 Box(
                     modifier = Modifier
@@ -815,7 +819,7 @@ private fun ConversationHistoryRow(
                 )
             } else if (conversation.isPinned) {
                 Icon(
-                    imageVector = MiuixIcons.Glass.Pin,
+                    imageVector = MapleIcons.Pin,
                     contentDescription = null,
                     modifier = Modifier
                         .padding(start = 6.dp)
@@ -844,7 +848,7 @@ private fun ConversationHistoryRow(
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        imageVector = MiuixIcons.Glass.More,
+                        imageVector = MapleIcons.More,
                         contentDescription = moreLabel,
                         modifier = Modifier
                             .size(20.dp)
@@ -883,111 +887,128 @@ private fun ConversationHistoryRow(
         val moveToGroupText = stringResource(R.string.maple_group_move)
         val deleteText = stringResource(R.string.action_delete)
         val overlayBackdrop = currentGlassOverlayBackdrop() ?: backdrop
-        val menuContent: @Composable ColumnScope.() -> Unit = {
-            GlassPopupItem(
-                text = pinText,
-                icon = MiuixIcons.Glass.Pin,
-                onClick = {
-                    showActionMenu = false
-                    onTogglePin()
-                },
-            )
-            GlassPopupItem(
-                text = renameText,
-                icon = MiuixIcons.Glass.Edit,
-                onClick = {
-                    showActionMenu = false
-                    onRename()
-                },
-            )
-            GlassPopupItem(
-                text = exportText,
-                icon = MiuixIcons.Glass.Download,
-                onClick = {
-                    showActionMenu = false
-                    onExport()
-                },
-            )
-            GlassPopupItem(
-                text = copyIdText,
-                icon = MiuixIcons.Glass.Copy,
-                onClick = {
-                    showActionMenu = false
-                    scope.launch {
-                        clipboard.setClipEntry(ClipEntry(ClipData.newPlainText(copyIdText, conversation.id)))
-                        haptics.confirm()
-                    }
-                },
-            )
-            GlassPopupItem(
-                text = moveToGroupText,
-                icon = MiuixIcons.Glass.FolderOutline,
-                onClick = {
-                    showActionMenu = false
-                    onMoveToGroup()
-                },
-            )
-            if (dragState != null) {
+        PluginSessionActionHost(conversation.id, composerAvailable = selected) { pluginActions, pluginBusy, openPlugin ->
+            val menuContent: @Composable ColumnScope.() -> Unit = {
                 GlassPopupItem(
-                    text = referenceText,
-                    icon = MiuixIcons.Glass.Link,
+                    text = pinText,
+                    icon = MapleIcons.Pin,
                     onClick = {
                         showActionMenu = false
-                        onReference()
+                        onTogglePin()
+                    },
+                )
+                GlassPopupItem(
+                    text = renameText,
+                    icon = MapleIcons.Edit,
+                    onClick = {
+                        showActionMenu = false
+                        onRename()
+                    },
+                )
+                GlassPopupItem(
+                    text = exportText,
+                    icon = MapleIcons.Download,
+                    onClick = {
+                        showActionMenu = false
+                        onExport()
+                    },
+                )
+                GlassPopupItem(
+                    text = copyIdText,
+                    icon = MapleIcons.Copy,
+                    onClick = {
+                        showActionMenu = false
+                        scope.launch {
+                            clipboard.setClipEntry(ClipEntry(ClipData.newPlainText(copyIdText, conversation.id)))
+                            haptics.confirm()
+                        }
+                    },
+                )
+                GlassPopupItem(
+                    text = moveToGroupText,
+                    icon = MapleIcons.FolderOutline,
+                    onClick = {
+                        showActionMenu = false
+                        onMoveToGroup()
+                    },
+                )
+                if (dragState != null) {
+                    GlassPopupItem(
+                        text = referenceText,
+                        icon = MapleIcons.Link,
+                        onClick = {
+                            showActionMenu = false
+                            onReference()
+                        },
+                    )
+                }
+                GlassPopupItem(
+                    text = branchText,
+                    icon = io.github.mangi.eta.ui.components.chat.ChatActionIcons.Branch,
+                    enabled = !conversation.isActiveRun,
+                    onClick = {
+                        showActionMenu = false
+                        onBranch()
+                    },
+                )
+                pluginActions.forEach { target ->
+                    GlassPopupItem(
+                        text = stringResource(R.string.maple_plugin_chat_action_label, pluginLabel(target.item), target.entry.title),
+                        icon = pluginTargetIcon(target) ?: Icons.Rounded.Extension,
+                        enabled = !pluginBusy,
+                        onClick = {
+                            showActionMenu = false
+                            openPlugin(target)
+                        },
+                    )
+                }
+                HorizontalDivider(
+                    modifier = Modifier.padding(
+                        horizontal = GlassPopupDefaults.DividerPaddingHorizontal,
+                        vertical = GlassPopupDefaults.DividerPaddingVertical,
+                    ),
+                    thickness = GlassPopupDefaults.DividerThickness,
+                )
+                GlassPopupItem(
+                    text = deleteText,
+                    icon = MapleIcons.Delete,
+                    contentColor = MiuixTheme.colorScheme.error,
+                    onClick = {
+                        showActionMenu = false
+                        onDelete()
                     },
                 )
             }
-            GlassPopupItem(
-                text = branchText,
-                icon = io.github.mangi.eta.ui.components.chat.ChatActionIcons.Branch,
-                enabled = !conversation.isActiveRun,
-                onClick = {
-                    showActionMenu = false
-                    onBranch()
-                },
-            )
-            HorizontalDivider(
-                modifier = Modifier.padding(
-                    horizontal = GlassPopupDefaults.DividerPaddingHorizontal,
-                    vertical = GlassPopupDefaults.DividerPaddingVertical,
-                ),
-                thickness = GlassPopupDefaults.DividerThickness,
-            )
-            GlassPopupItem(
-                text = deleteText,
-                icon = MiuixIcons.Glass.Delete,
-                contentColor = MiuixTheme.colorScheme.error,
-                onClick = {
-                    showActionMenu = false
-                    onDelete()
-                },
-            )
-        }
-        TopLayer {
-            if (selected) {
-                GlassTransformPopup(
-                    show = showActionMenu,
-                    onDismissRequest = { showActionMenu = false },
-                    anchor = moreAnchor,
-                    backdrop = overlayBackdrop,
-                    anchorContent = {
-                        Icon(
-                            imageVector = MiuixIcons.Glass.More,
-                            contentDescription = null,
-                            modifier = Modifier.size(20.dp),
-                            tint = summaryColor,
-                        )
-                    },
-                    content = menuContent,
-                )
-            } else {
-                GlassPopup(
-                    show = showActionMenu,
-                    onDismissRequest = { showActionMenu = false },
-                    anchorBounds = rowBounds,
-                    backdrop = overlayBackdrop,
-                    content = menuContent,
-                )
+            TopLayer {
+                if (selected) {
+                    GlassTransformPopup(
+                        show = showActionMenu,
+                        onDismissRequest = { showActionMenu = false },
+                        anchor = moreAnchor,
+                        backdrop = overlayBackdrop,
+                        sizing = GlassPopupSizing(maxHeight = Dp.Infinity),
+                        anchorContent = {
+                            Icon(
+                                imageVector = MapleIcons.More,
+                                contentDescription = null,
+                                modifier = Modifier.size(20.dp),
+                                tint = summaryColor,
+                            )
+                        },
+                        // MIUIX probes only eight direct children; measure all actions as one column.
+                        content = { Column(Modifier.fillMaxWidth()) { menuContent() } },
+                    )
+                } else {
+                    GlassPopup(
+                        show = showActionMenu,
+                        onDismissRequest = { showActionMenu = false },
+                        anchorBounds = rowBounds,
+                        backdrop = overlayBackdrop,
+                        sizing = GlassPopupSizing(maxHeight = Dp.Infinity),
+                        // MIUIX probes only eight direct children; measure all actions as one column.
+                        content = { Column(Modifier.fillMaxWidth()) { menuContent() } },
+                    )
+                }
             }
         }
     }
@@ -1014,7 +1035,7 @@ private fun EmptyConversations(isSearching: Boolean, groupFiltered: Boolean = fa
             contentAlignment = Alignment.Center,
         ) {
             Icon(
-                imageVector = if (isSearching) MiuixIcons.Glass.Search else ConversationPaneIcons.BrandMark,
+                imageVector = if (isSearching) MapleIcons.Search else ConversationPaneIcons.BrandMark,
                 contentDescription = null,
                 modifier = Modifier.size(if (isSearching) 24.dp else 20.dp),
                 tint = primaryTextColor.copy(alpha = 0.72f),

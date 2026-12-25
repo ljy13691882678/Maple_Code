@@ -98,6 +98,7 @@ internal object PhonePages {
     const val SKILLS = "skills"
     const val LOG = "log"
     const val SELF_CHECK = "self_check"
+    const val VIRTUAL_DISPLAY = "virtual_display"
 }
 
 @Composable
@@ -120,6 +121,7 @@ internal fun PhoneControlScreen(
         PhonePages.RESTRICTIONS -> PhoneRestrictionsPage(context, onBack)
         PhonePages.APP_RULES -> PhoneAppRulesPage(context, onBack)
         PhonePages.CONNECTION -> PhoneConnectionPage(context, onBack)
+        PhonePages.VIRTUAL_DISPLAY -> VirtualDisplaySettingsPage(context, { onOpenPage(PhonePages.CONNECTION) }, onBack)
         PhonePages.SKILLS -> PhoneSkillsPage(context, onBack)
         PhonePages.LOG -> PhoneLogPage(onBack)
         PhonePages.SELF_CHECK -> PhoneSelfCheckPage(context, onBack)
@@ -128,6 +130,19 @@ internal fun PhoneControlScreen(
 }
 
 private val READINESS_IDS = listOf("accessibility", "notifications", "overlay", "background")
+
+@Composable
+internal fun PhoneConnectionPreference(onOpen: () -> Unit) {
+    val connections by PrivilegedConnections.state.collectAsStateWithLifecycle()
+    MapleArrowPreference(
+        title = stringResource(R.string.maple_phone_ui_connection),
+        summary = connections.active?.let {
+            stringResource(R.string.maple_phone_ui_connection_active, AndroidShellTool.identityLabel(it))
+        } ?: stringResource(R.string.maple_phone_ui_connection_none),
+        icon = Icons.Rounded.Usb,
+        onClick = onOpen,
+    )
+}
 
 @Composable
 private fun PhoneControlMainPage(
@@ -141,7 +156,6 @@ private fun PhoneControlMainPage(
     val approval by ApprovalSettingsStore.settings.collectAsStateWithLifecycle()
     val task by PhoneTaskMonitor.active.collectAsStateWithLifecycle()
     val drafts by PhoneSkillDrafts.drafts.collectAsStateWithLifecycle()
-    val connections by PrivilegedConnections.state.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     val writer = rememberPhoneSettingsWriter(context)
     var showConsent by remember { mutableStateOf(false) }
@@ -201,6 +215,13 @@ private fun PhoneControlMainPage(
         }
 
         settingsGroup(key = "phone_ready", titleRes = R.string.maple_phone_ui_group_ready) {
+            MapleArrowPreference(
+                title = stringResource(R.string.maple_virtual_title),
+                summary = stringResource(R.string.maple_virtual_summary),
+                icon = Icons.Rounded.Layers,
+                onClick = { onOpenPage(PhonePages.VIRTUAL_DISPLAY) },
+            )
+            RuntimeInspectionPreference(context)
             val items = permissionState.items.filter { it.id in READINESS_IDS }
             items.forEach { item ->
                 MapleArrowPreference(
@@ -348,14 +369,7 @@ private fun PhoneControlMainPage(
             }
         }
         settingsGroup(key = "phone_more", titleRes = R.string.maple_phone_ui_group_more) {
-            MapleArrowPreference(
-                title = stringResource(R.string.maple_phone_ui_connection),
-                summary = connections.active?.let {
-                    stringResource(R.string.maple_phone_ui_connection_active, AndroidShellTool.identityLabel(it))
-                } ?: stringResource(R.string.maple_phone_ui_connection_none),
-                icon = Icons.Rounded.Usb,
-                onClick = { onOpenPage(PhonePages.CONNECTION) },
-            )
+            PhoneConnectionPreference { onOpenPage(PhonePages.CONNECTION) }
             MapleArrowPreference(
                 title = stringResource(R.string.maple_phone_ui_skills),
                 summary = stringResource(R.string.maple_phone_ui_skills_summary, drafts.size),

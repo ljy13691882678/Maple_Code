@@ -55,11 +55,16 @@ internal fun toolDisplayName(resources: Resources, name: String): String {
 
 @StringRes
 internal fun toolDisplayNameResource(name: String): Int? = when (name) {
+    "ask_user" -> R.string.maple_question_tool_name
+    "show_widget" -> R.string.maple_widget_tool_name
+    "tool_search" -> R.string.maple_tool_search
+    "tool_invoke" -> R.string.maple_tool_invoke
     "observe_screen" -> R.string.tool_observe_screen
     "release_gui" -> R.string.tool_release_gui
     "present_to_user" -> R.string.tool_present_to_user
     "tap" -> R.string.tool_tap
     "tap_element" -> R.string.tool_tap_element
+    "phone_plan" -> R.string.maple_dive_plan_action
     "tap_area" -> R.string.tool_tap_area
     "long_press" -> R.string.tool_long_press
     "long_press_element" -> R.string.tool_long_press_element

@@ -4,8 +4,10 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.webkit.MimeTypeMap
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -13,8 +15,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.EditNote
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -22,11 +22,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import io.github.mangi.eta.R
@@ -38,10 +40,13 @@ import io.github.mangi.eta.agent.terminal.linux.LinuxEnvironmentPaths
 import io.github.mangi.eta.data.repository.LinuxEnvironmentSettingsRepository
 import io.github.mangi.eta.data.share.ShareFileExporter
 import io.github.mangi.eta.ui.components.maple.MapleCrossfade
+import io.github.mangi.eta.ui.components.ChatVideoPreviewRequests
 import io.github.mangi.eta.ui.components.maple.MapleDimens
+import io.github.mangi.eta.ui.components.maple.MapleExpand
 import io.github.mangi.eta.ui.components.maple.MapleInlineError
 import io.github.mangi.eta.ui.components.maple.SettingsIcon
 import io.github.mangi.eta.ui.components.maple.rememberMapleHaptics
+import io.github.mangi.eta.ui.components.plugin.PluginFileActions
 import io.github.mangi.eta.ui.navigation.AppRoute
 import java.io.File
 import java.nio.file.NoSuchFileException
@@ -118,8 +123,10 @@ internal object ChatFileOpener {
             .getOrElse { failure -> return reasonFor(context, failure, file) }
         return try {
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", staged)
+            val mimeType = mimeTypeOf(staged.name)
+            if (mimeType.startsWith("video/") && ChatVideoPreviewRequests.openStaged(context, uri, file.name)) return null
             val view = Intent(Intent.ACTION_VIEW)
-                .setDataAndType(uri, mimeTypeOf(staged.name))
+                .setDataAndType(uri, mimeType)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             context.startActivity(
                 Intent.createChooser(view, context.getString(R.string.maple_chat_files_open_with))
@@ -185,51 +192,84 @@ internal object ChatFileOpener {
     )
 }
 
-/** 每轮结束后挂在最终回答下方：本轮写入或修改的文件，逐个可打开。超过 [CollapsedCount] 个时可展开。 */
+/**
+ * 每轮结束后挂在最终回答下方：本轮写入或修改的文件，逐个可打开。
+ * 不超过 [MaxListedFiles] 个时直接列出；更多时默认折叠成标题行，点按展开或收起。
+ */
 @Composable
 internal fun AgentTurnFilesCard(
     files: List<AgentFileReference>,
     modifier: Modifier = Modifier,
+    artifactOwnerId: String = "",
 ) {
+    val collapsible = files.size > MaxListedFiles
     var expanded by rememberSaveable(files.firstOrNull()?.path) { mutableStateOf(false) }
     val haptics = rememberMapleHaptics()
-    val shown = if (expanded) files else files.take(CollapsedCount)
+    val onExpandItem = LocalOnChatItemExpand.current
+    val title = pluralStringResource(R.plurals.maple_chat_files_title, files.size, files.size)
+    val titleStyle = MiuixTheme.textStyles.footnote1
+    val titleColor = MiuixTheme.colorScheme.onSurfaceVariantSummary
     Card(
         modifier = modifier.fillMaxWidth(),
         insideMargin = PaddingValues(vertical = 4.dp),
     ) {
-        Text(
-            text = pluralStringResource(R.plurals.maple_chat_files_title, files.size, files.size),
-            style = MiuixTheme.textStyles.footnote1,
-            fontWeight = FontWeight.Medium,
-            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-            modifier = Modifier.padding(horizontal = MapleDimens.CardContentPadding, vertical = 6.dp),
-        )
-        shown.forEach { file -> AgentFileOpenRow(file = file) }
-        if (files.size > CollapsedCount) {
-            BasicComponent(
-                title = if (expanded) {
-                    stringResource(R.string.maple_chat_files_collapse)
-                } else {
-                    stringResource(R.string.maple_chat_files_show_all, files.size)
-                },
-                titleColor = top.yukonga.miuix.kmp.basic.BasicComponentDefaults.titleColor(
-                    color = MiuixTheme.colorScheme.primary,
-                ),
-                insideMargin = PaddingValues(horizontal = MapleDimens.CardContentPadding, vertical = 10.dp),
-                endActions = {
-                    Icon(
-                        imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                        contentDescription = null,
-                        tint = MiuixTheme.colorScheme.primary,
-                        modifier = Modifier.size(MapleDimens.IconSize),
-                    )
-                },
-                onClick = {
-                    haptics.click()
-                    expanded = !expanded
-                },
+        if (!collapsible) {
+            Text(
+                text = title,
+                style = titleStyle,
+                fontWeight = FontWeight.Medium,
+                color = titleColor,
+                modifier = Modifier.padding(horizontal = MapleDimens.CardContentPadding, vertical = 6.dp),
             )
+            files.forEach { file ->
+                AgentFileOpenRow(
+                    file = file,
+                    messageId = artifactOwnerId,
+                    artifactId = if (artifactOwnerId.isBlank()) "" else "$artifactOwnerId:${file.path}",
+                )
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable {
+                        haptics.click()
+                        if (!expanded) onExpandItem()
+                        expanded = !expanded
+                    }
+                    .padding(horizontal = MapleDimens.CardContentPadding, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = title,
+                    style = titleStyle,
+                    fontWeight = FontWeight.Medium,
+                    color = titleColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                ExpandChevron(
+                    expanded = expanded,
+                    contentDescription = if (expanded) {
+                        stringResource(R.string.maple_chat_files_collapse)
+                    } else {
+                        stringResource(R.string.maple_chat_files_show_all, files.size)
+                    },
+                    modifier = Modifier.padding(start = 6.dp),
+                )
+            }
+            MapleExpand(visible = expanded) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    files.forEach { file ->
+                        AgentFileOpenRow(
+                            file = file,
+                            messageId = artifactOwnerId,
+                            artifactId = if (artifactOwnerId.isBlank()) "" else "$artifactOwnerId:${file.path}",
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -239,6 +279,9 @@ internal fun AgentTurnFilesCard(
 internal fun AgentFileOpenRow(
     file: AgentFileReference,
     modifier: Modifier = Modifier,
+    artifactId: String = "",
+    messageId: String = "",
+    diffPreview: String? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -296,7 +339,13 @@ internal fun AgentFileOpenRow(
         )
         // 打不开时原因留在这一行下面（自带展开/收起过渡）。
         MapleInlineError(message = error)
+        PluginFileActions(
+            path = file.path,
+            artifactId = artifactId,
+            messageId = messageId,
+            diffPreview = diffPreview,
+        )
     }
 }
 
-private const val CollapsedCount = 5
+private const val MaxListedFiles = 3

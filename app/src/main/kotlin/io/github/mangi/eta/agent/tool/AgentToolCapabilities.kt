@@ -10,12 +10,16 @@ import io.github.mangi.eta.agent.accessibility.AccessibilityProtectionClient
 import io.github.mangi.eta.agent.device.AgentNotificationHistoryService
 import io.github.mangi.eta.agent.device.RootAccessState
 import io.github.mangi.eta.agent.device.RootAccess
+import io.github.mangi.eta.agent.phone.PhoneControlSettingsStore
+import io.github.mangi.eta.agent.artseek.ArtseekRuntime
+import io.github.mangi.eta.agent.artseek.ArtseekStatus
+import io.github.mangi.eta.agent.phone.MapleDiveSettingsStore
 import java.util.Locale
 import org.json.JSONArray
 import io.github.mangi.eta.agent.tool.device.SystemStateControls
 import io.github.mangi.eta.agent.tool.personal.AgentPersonalContextTools
 
-/** 每轮冻结的运行条件；不包含用户开关，也不触发授权请求。 */
+/** 每轮冻结的运行条件，不触发授权请求；真实 Android 运行必须通过 [capture] 读取用户开关。 */
 internal data class AgentToolCapabilities(
     val rootAvailable: Boolean,
     val rootState: RootAccessState? = null,
@@ -32,15 +36,28 @@ internal data class AgentToolCapabilities(
     val hotspotAvailable: Boolean = true,
     val nfcAvailable: Boolean = true,
     val nightLightAvailable: Boolean = true,
+    val phoneControlEnabled: Boolean = true,
+    val mapleDive: Boolean = false,
+    /** null 表示关闭；只在 Dive 中按轮读取自检状态，不把错误原文写入提示词。 */
+    val artseek: ArtseekStatus? = null,
+    val runtimeInspectionEnabled: Boolean = false,
 ) {
     fun unavailableCode(name: String): String? {
+        if (mapleDive && name in DIVE_CLIPBOARD_TOOLS) return "DIRECT_INPUT_REQUIRED"
+        if (name == "runtime_inspect" && !runtimeInspectionEnabled) return "RUNTIME_INSPECTION_OFF"
+        if (AgentToolRequirements.requiresGuiControl(name) || name == "android_shell") {
+            if (mapleDive && !accessibilityAvailable) return "ACCESSIBILITY_UNAVAILABLE"
+            if (!mapleDive && !phoneControlEnabled) return "PHONE_CONTROL_OFF"
+        }
         if (name in setOf("get_flashlight", "set_flashlight") && !flashlightAvailable) return "DEVICE_UNSUPPORTED"
         if (name in setOf("get_hotspot", "set_hotspot") && !hotspotAvailable) return "DEVICE_UNSUPPORTED"
         val requirement = AgentToolRequirements.find(name) ?: return "UNKNOWN_TOOL"
         if (requirement.rootRequirement == RootRequirement.REQUIRED && !rootAvailable) return "ROOT_REQUIRED"
         if (requirement.lsposedRequirement == LsposedRequirement.REQUIRED && !lsposedAvailable) return "LSPOSED_REQUIRED"
         if (requirement.colorOs && !colorOs) return "DEVICE_UNSUPPORTED"
-        if (requirement.accessibility && !accessibilityAvailable && !accessibilityRecoveryAvailable) {
+        if (AgentToolRequirements.requiresAccessibility(name, rootAvailable) &&
+            !accessibilityAvailable && !accessibilityRecoveryAvailable
+        ) {
             return "ACCESSIBILITY_UNAVAILABLE"
         }
         return when (requirement.systemAccess) {
@@ -57,7 +74,7 @@ internal data class AgentToolCapabilities(
     }
 
     fun project(tools: JSONArray): JSONArray {
-        val rootProjected = AgentToolRequirements.project(tools, rootAvailable)
+        val rootProjected = AgentToolRequirements.project(tools, rootAvailable, mapleDive)
         return JSONArray().also { visible ->
             for (index in 0 until rootProjected.length()) {
                 val tool = rootProjected.getJSONObject(index)
@@ -74,10 +91,12 @@ internal data class AgentToolCapabilities(
     }
 
     companion object {
+        val DIVE_CLIPBOARD_TOOLS = setOf("paste_text", "set_clipboard")
+
         fun isColorOsDevice(): Boolean = Build.MANUFACTURER.lowercase(Locale.ROOT) in
             setOf("oppo", "oneplus", "realme")
 
-        fun capture(context: Context): AgentToolCapabilities {
+        fun capture(context: Context, mapleDive: Boolean = false): AgentToolCapabilities {
             val root = RootAccess.state.value
             return AgentToolCapabilities(
                 rootAvailable = root.isGranted,
@@ -99,6 +118,13 @@ internal data class AgentToolCapabilities(
                 hotspotAvailable = Build.VERSION.SDK_INT >= 36,
                 nfcAvailable = context.packageManager.hasSystemFeature(PackageManager.FEATURE_NFC),
                 nightLightAvailable = context.resources.getIdentifier("config_nightDisplayAvailable", "bool", "android").let { it != 0 && context.resources.getBoolean(it) },
+                phoneControlEnabled = mapleDive || PhoneControlSettingsStore.current(context).enabled,
+                mapleDive = mapleDive,
+                artseek = if (mapleDive && MapleDiveSettingsStore.current(context).artseekEnabled) {
+                    ArtseekRuntime.prepare(context)
+                    ArtseekRuntime.status.value
+                } else null,
+                runtimeInspectionEnabled = PhoneControlSettingsStore.current(context).runtimeInspectionEnabled,
             )
         }
     }

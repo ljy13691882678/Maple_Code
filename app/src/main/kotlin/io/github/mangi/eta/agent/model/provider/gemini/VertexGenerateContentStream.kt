@@ -18,6 +18,7 @@ import io.github.mangi.eta.agent.model.provider.readProviderSse
 /** 解析 Vertex AI `streamGenerateContent?alt=sse` 响应，完整保留同轮回放所需的 `thoughtSignature`。 */
 internal class VertexGenerateContentStream(
     private val onEvent: (ProviderEvent) -> Unit,
+    private val providerId: String = "",
 ) {
     private data class RecordedCall(
         val id: String,
@@ -31,6 +32,7 @@ internal class VertexGenerateContentStream(
     )
 
     private val rawParts = mutableListOf<JSONObject>()
+    private var mergedText: StringBuilder? = null
     private val textBlocks = mutableListOf<TextBlock>()
     private val thoughtChunks = mutableListOf<String>()
     private val calls = mutableListOf<RecordedCall>()
@@ -64,6 +66,7 @@ internal class VertexGenerateContentStream(
             throw AgentModelFailure.stream(
                 error,
                 AppStrings.get(R.string.provider_err_vertex_stream_failed, "Vertex AI Gemini 流式响应失败。"),
+                providerId,
             )
         }
         chunk.optJSONObject("usageMetadata")?.let(::mergeUsage)
@@ -172,10 +175,18 @@ internal class VertexGenerateContentStream(
             !previous.has("thoughtSignature") &&
             previous.optBoolean("thought", false) == isThought
         if (canMergeText) {
-            previous.put("text", previous.optString("text", "") + part.optString("text", ""))
+            val buffer = mergedText ?: StringBuilder(previous.optString("text", "")).also { mergedText = it }
+            buffer.append(part.optString("text", ""))
         } else {
+            flushMergedText()
             rawParts += part
         }
+    }
+
+    private fun flushMergedText() {
+        val buffer = mergedText ?: return
+        rawParts.last().put("text", buffer.toString())
+        mergedText = null
     }
 
     private fun closeActiveThinking() {
@@ -252,6 +263,7 @@ internal class VertexGenerateContentStream(
             )
         }
         if (rawParts.isNotEmpty()) {
+            flushMergedText()
             val serializedParts = JSONArray().also { array -> rawParts.forEach(array::put) }
             GeminiEphemeralState.attachVertexParts(result, serializedParts)
         }

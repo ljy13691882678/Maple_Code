@@ -122,10 +122,11 @@ internal object ProviderRepository {
             provider.withSortOrder(nextOrder).also { replaceProvider(it) }
         }
         repairSelection()
+        SpeechSettingsRepository.configureDeepSeekInput(applicationContext, added)
         return added
     }
 
-    suspend fun updateProvider(provider: ProviderSetting) {
+    suspend fun updateProvider(provider: ProviderSetting, includeModels: Boolean = false) {
         mutationMutex.withLock {
             val previous = requireNotNull(providerById(provider.id)) {
                 AppStrings.get(R.string.repo_err_provider_not_found, "Provider 不存在")
@@ -133,11 +134,20 @@ internal object ProviderRepository {
             if (previous.authMode != provider.authMode) {
                 forgetCredentials(provider.id)
             }
-            require(dao().updateProvider(provider.toEntity()) == 1) {
+            if (includeModels) {
+                replaceProvider(provider)
+            } else require(dao().updateProvider(provider.toEntity()) == 1) {
                 AppStrings.get(R.string.repo_err_provider_not_found, "Provider 不存在")
             }
         }
         repairSelection()
+        SpeechSettingsRepository.configureDeepSeekInput(applicationContext, provider)
+    }
+
+    internal suspend fun clearMatchingApiKey(id: String, matches: (String) -> Boolean): Boolean = mutationMutex.withLock {
+        val provider = providerById(id) ?: return@withLock false
+        if (provider.authMode != ProviderAuthModes.API_KEY || provider.apiKey.isBlank() || !matches(provider.apiKey)) return@withLock false
+        dao().updateProvider(provider.withApiKey("").toEntity()) == 1
     }
 
     internal suspend fun replaceModels(providerId: String, models: List<Model>) {

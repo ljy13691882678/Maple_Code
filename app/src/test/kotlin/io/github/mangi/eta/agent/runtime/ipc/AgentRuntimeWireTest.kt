@@ -290,9 +290,34 @@ class AgentRuntimeWireTest {
 
     @Test
     fun retryEventSurvivesIpcAndArchiveJson() {
-        val event = AgentEvent.ModelRetryScheduled(7, 2, 3, 4_000, "MODEL_TIMEOUT")
+        val event = AgentEvent.ModelRetryScheduled(7, 2, 3, 4_000, "HTTP_503",
+            "HTTP 503\nget_channel_failed\nNo available route; request_id=request-17")
         assertEquals(event, AgentRuntimeWire.eventFromBundle(AgentRuntimeWire.eventToBundle(event)))
         assertEquals(event, AgentEventJsonCodec.decode(AgentEventJsonCodec.encode(event)))
+        assertFalse(event.toLogLine().contains("request-17"))
+
+        val legacy = AgentRuntimeWire.eventToBundle(event).apply { remove("reason_detail") }
+        val restored = AgentRuntimeWire.eventFromBundle(legacy) as AgentEvent.ModelRetryScheduled
+        assertEquals("", restored.reasonDetail)
+        assertTrue(restored.displayMessage.contains("HTTP_503"))
+        assertEquals(restored, AgentEventJsonCodec.decode(AgentEventJsonCodec.encode(restored)))
+    }
+
+    @Test
+    fun balanceResultKeepsRechargeCodeAndResponseDetailsThroughIpc() {
+        val result = AgentRuntimeWire.RunResult(
+            runId = "balance-run", ok = false, content = "",
+            error = "余额不足\nHTTP 403\nINSUFFICIENT_BALANCE\nInsufficient balance",
+            errorCode = AgentRuntimeWire.ERROR_BALANCE_EXHAUSTED,
+        )
+        assertEquals(result, AgentRuntimeWire.runResultFromBundle(AgentRuntimeWire.toBundle(result)))
+        val completed = AgentRuntimeWire.CompletedRun(
+            AgentRuntimeWire.EntryHandoff("balance-run", AgentRuntimeWire.AGENT_UI_HANDOFF_SOURCE, "conversation"), result, 1,
+        )
+        val restored = AgentRuntimeWire.completedRunsFromBundle(AgentRuntimeWire.completedRunsToBundle(listOf(completed)))
+            .single().result
+        assertEquals(AgentRuntimeWire.ERROR_BALANCE_EXHAUSTED, restored.errorCode)
+        assertEquals(result.error, restored.error)
     }
 
     @Test
@@ -788,7 +813,12 @@ class AgentRuntimeWireTest {
                     cacheWriteTokens = 150,
                     requestKind = AgentTokenUsage.REQUEST_KIND_CHAT,
                 ),
+                requestUsage = AgentTokenUsage(inputTokens = 600, outputTokens = 120, cachedTokens = 200, cacheWriteTokens = 20),
+                requestModel = "actual-model",
+                requestProvider = "actual-provider",
+                requestInputIncludesCache = true,
             ),
+            AgentEvent.UsageReceived(round = 1, usage = AgentTokenUsage(inputTokens = 10)),
             AgentEvent.ToolStarted(
                 round = 2,
                 toolCallId = "call_abc",

@@ -3,7 +3,10 @@ package io.github.mangi.eta.agent.runtime
 import android.content.Context
 import io.github.mangi.eta.R
 import io.github.mangi.eta.agent.accessibility.AgentAccessibilityKeeper
+import io.github.mangi.eta.agent.voice.MapleDiveEntry
 import io.github.mangi.eta.agent.approval.AgentApprovalGate
+import io.github.mangi.eta.agent.phone.MapleDivePlan
+import io.github.mangi.eta.agent.device.RootAccess
 import io.github.mangi.eta.agent.goal.AgentGoalContinuationController
 import io.github.mangi.eta.agent.goal.AgentTaskPrompts
 import io.github.mangi.eta.agent.goal.AgentTaskToolCatalog
@@ -37,12 +40,23 @@ import io.github.mangi.eta.agent.subagent.SubagentExecutor
 import io.github.mangi.eta.agent.mcp.McpRunSnapshot
 import io.github.mangi.eta.agent.mcp.McpToolExecutor
 import io.github.mangi.eta.agent.mcp.RoutingToolExecutor
+import io.github.mangi.eta.agent.plugin.PluginRoutingToolExecutor
+import io.github.mangi.eta.agent.plugin.PluginRunContext
+import io.github.mangi.eta.agent.plugin.PluginStore
+import io.github.mangi.eta.agent.plugin.PluginToolExecutor
+import io.github.mangi.eta.agent.plugin.PluginToolRunSnapshot
+import io.github.mangi.eta.agent.plugin.hasTextRedaction
 import io.github.mangi.eta.agent.overlay.AgentOverlayVisibilityPolicy
-import io.github.mangi.eta.agent.skill.SkillCompatibilityChecker
-import io.github.mangi.eta.agent.skill.SkillContext
 import io.github.mangi.eta.agent.skill.SkillRuntime
+import io.github.mangi.eta.agent.skill.SkillReferenceProjection
 import io.github.mangi.eta.agent.skill.PublicGitHubSkillSource
 import io.github.mangi.eta.agent.tool.AgentLocalTools
+import io.github.mangi.eta.agent.question.UserQuestion
+import io.github.mangi.eta.agent.widget.InlineWidget
+import io.github.mangi.eta.agent.widget.InlineWidgetToolCatalog
+import io.github.mangi.eta.agent.widget.InlineWidgetToolExecutor
+import io.github.mangi.eta.agent.widget.WebViewInlineWidgetVerifier
+import io.github.mangi.eta.agent.model.catalog.AgentQuestionToolCatalog
 import io.github.mangi.eta.agent.tool.AgentToolRequirements
 import io.github.mangi.eta.agent.tool.AgentToolCapabilities
 import io.github.mangi.eta.agent.tool.PendingSkillConflictCapabilityParser
@@ -120,15 +134,69 @@ internal class AgentRuntimeRunExecutor(
         // 失败清理需要在 try 外拿到会话 id。
         var memoryConversationId: String? = null
         val result = try {
+            val mapleDive = request.isMapleDive
+            if (mapleDive) {
+                MapleDiveEntry.missingPermission(appContext)?.let { error(appContext.getString(it)) }
+                MapleDiveEntry.prepareObservation(appContext)
+            }
             val contextWindow = request.config.knownContextWindow
             checkpointRecorder = AgentRunCheckpointRecorder.create(appContext, request)
             entrySurfaceGuard = EntrySurfaceGuard.from(
                 handoff = request.handoff,
                 logger = AndroidAgentLogger,
                 etaVoiceSurfaceDismissal = {
-                    EtaAssistantOverlayService.dismissForForegroundOperation(appContext)
+                    EtaAssistantOverlayService.dismissForForegroundOperation(appContext, request.runId)
                 },
             )
+            if (request.config.isImageGeneration && request.operation != AgentRuntimeWire.OP_CHAT) {
+                throw AgentModelExecutionException(
+                    AgentModelFailure(
+                        "IMAGE_MODEL_OPERATION_UNSUPPORTED",
+                        false,
+                        AppStrings.get(R.string.maple_inference_unsupported, "模型服务不支持此操作。"),
+                    ),
+                    "",
+                    emptyList(),
+                )
+            }
+            if (DirectImageRun.applies(request)) {
+                val conversationId = request.handoff
+                    ?.takeIf { it.source == AgentRuntimeWire.AGENT_UI_HANDOFF_SOURCE }
+                    ?.let { AgentUiHandoffPayload.from(it.payload).conversationId }
+                    ?.takeIf { it.isNotBlank() }
+                val imageExecutor = ImageGenToolExecutor(
+                    context = appContext,
+                    conversationId = conversationId,
+                    sessionKey = request.effectiveModelSessionId,
+                    currentTurnUserImages = { runController.currentTurnUserImages ?: request.images },
+                    runController = runController,
+                    runtimeConfigOverride = DirectImageRun.runtimeConfig(
+                        request.config,
+                        runBlocking { ImageGenSettingsRepository.settings() },
+                    ),
+                )
+                val completedResponse = DirectImageRun.execute(
+                    request = request,
+                    runController = runController,
+                    executeTool = imageExecutor::execute,
+                    onTranscript = { transcript ->
+                        AgentRunCheckpointStore.saveTranscript(appContext, request.runId, transcript)
+                        session.updateTranscript(transcript)
+                    },
+                ) { event ->
+                    timing.accept(event)
+                    acceptEvent(session, event, archivedEvents, entrySurfaceGuard, checkpointRecorder)
+                }
+                response = completedResponse
+                AgentRuntimeWire.RunResult(
+                    runId = request.runId,
+                    ok = true,
+                    content = completedResponse.content,
+                    transcript = completedResponse.transcript,
+                    operation = request.operation,
+                    isImageGeneration = true,
+                )
+            } else {
             val skillIndexService = SkillRuntime.createIndexService(appContext)
             val skillLoader = SkillRuntime.createLoader(appContext)
             val skillResourceReader = SkillRuntime.createResourceReader(appContext)
@@ -137,10 +205,7 @@ internal class AgentRuntimeRunExecutor(
                 cacheRoot = appContext.cacheDir,
                 baseClient = AgentHttpClient.client,
             )
-            val skillContext = SkillContext(
-                installedSkills = skillIndexService.listInstalledSkills()
-                    .filter { SkillCompatibilityChecker.evaluate(it).available },
-            )
+            val localSkills = skillIndexService.contextForRun()
             val memoryEnabled = runBlocking { AgentMemoryRepository.isEnabled() }
             val uiPayload = request.handoff
                 ?.takeIf { it.source == AgentRuntimeWire.AGENT_UI_HANDOFF_SOURCE }
@@ -151,6 +216,18 @@ internal class AgentRuntimeRunExecutor(
                 ?.let(ScheduledTaskRunContext::fromAdapterPayload)
             val conversationId = uiPayload?.conversationId
                 ?.takeIf { it.isNotBlank() }
+            val pluginContext = conversationId?.takeIf {
+                request.operation == AgentRuntimeWire.OP_CHAT && scheduledRunContext == null &&
+                    PluginStore.installed.value.any { plugin ->
+                        plugin.registeredSkills > 0 || plugin.registeredPrompts > 0 || plugin.hasTextRedaction()
+                    }
+            }?.let { PluginRunContext(it, runId = request.runId) }
+            if (pluginContext != null && PluginStore.installed.value.any { it.registeredSkills > 0 }) {
+                pluginContext.discover(skillIndexService.listSkillsForManagement())
+            }
+            val skillContext = if (pluginContext == null) localSkills else localSkills.copy(
+                installedSkills = localSkills.installedSkills + pluginContext.available(),
+            )
             memoryConversationId = conversationId
             val roleplayContext = conversationId?.let { id ->
                 runBlocking { RoleplayRunContext.resolve(appContext, id, contextWindow, memoryEnabled) }
@@ -218,7 +295,8 @@ internal class AgentRuntimeRunExecutor(
             } else {
                 AgentMemoryContext.DISABLED
             }
-            if (request.config.terminalTools || request.config.deviceDirectTools) {
+            // Dive 以无障碍为基础；Root 由应用异步探测，普通读屏不等待可选增强。
+            if (!mapleDive && (request.config.terminalTools || request.config.deviceDirectTools)) {
                 // 启动探测由 App 拥有；模型首轮等待其结果，并在历史曾授权但临时未就绪时自动复检。
                 runController.throwIfCancelled()
                 io.github.mangi.eta.agent.device.RootAccess.awaitOrRetryIfPreviouslyGranted(appContext)
@@ -228,7 +306,7 @@ internal class AgentRuntimeRunExecutor(
                 McpRunSnapshot.EMPTY
             } else {
                 runBlocking {
-                    runCatching { McpRunSnapshot.load() }.getOrElse { throwable ->
+                    runCatching { McpRunSnapshot.load(io.github.mangi.eta.agent.mcp.McpReferenceProjection.serverIds(request.prompt)) }.getOrElse { throwable ->
                         AndroidAgentLogger.warnThrottled("agent_mcp_snapshot_failed") {
                             "MCP tool snapshot unavailable: type=${throwable.safeLogType()}"
                         }
@@ -237,6 +315,11 @@ internal class AgentRuntimeRunExecutor(
                 }
             }
             val mcpTools = JSONArray().also(mcpSnapshot::appendModelTools)
+            val pluginToolsInCatalog = conversationId != null && scheduledRunContext == null &&
+                supportsHistoryTool(request.operation)
+            val pluginSnapshot = if (pluginToolsInCatalog) {
+                PluginToolRunSnapshot.capture(PluginStore.installed.value)
+            } else PluginToolRunSnapshot.EMPTY
             val browserKey = AgentConversationIdentity.fromHandoff(request.handoff, request.runId)
             browserBinding = BrowserSessionRegistry.acquireRun(browserKey, request.runId)
             guiRun = guiControl.openRun(request.runId, runController) { status ->
@@ -247,6 +330,11 @@ internal class AgentRuntimeRunExecutor(
             }
             val executor = AgentLocalTools(
                 context = appContext,
+                mapleDive = mapleDive,
+                hasPendingSteering = { runController.hasPendingSteering },
+                modelConfig = request.config,
+                phoneScreenMode = io.github.mangi.eta.agent.phone.PhoneScreenMode.fromPrompt(request.prompt)
+                    ?: io.github.mangi.eta.agent.phone.PhoneControlSettingsStore.current(appContext).screenMode,
                 logger = AndroidAgentLogger,
                 browserRunId = request.runId,
                 browserSession = BrowserSessionRegistry.get(browserKey),
@@ -271,6 +359,7 @@ internal class AgentRuntimeRunExecutor(
                     request.config.deviceSensitiveActionTools &&
                         currentPermissions().deviceSensitiveActionTools
                 },
+                supportsImageInput = { request.config.supportsImageInput },
                 memoryToolsEnabled = {
                     runBlocking { AgentMemoryRepository.isEnabled() }
                 },
@@ -281,7 +370,7 @@ internal class AgentRuntimeRunExecutor(
                 },
                 beforeToolExecution = { toolName ->
                     val requiresAccessibility =
-                        AgentToolRequirements.requiresAccessibility(toolName)
+                        AgentToolRequirements.requiresAccessibility(toolName, rootAvailable = RootAccess.isGranted)
                     if (
                         !requiresAccessibility &&
                         !AgentOverlayVisibilityPolicy.requiresEntrySurfaceDismissal(toolName)
@@ -309,22 +398,30 @@ internal class AgentRuntimeRunExecutor(
                     }
                 },
                 skillIndexService = skillIndexService,
+                pluginContext = pluginContext,
                 skillLoader = skillLoader,
                 skillResourceReader = skillResourceReader,
                 githubSkillSource = githubSkillSource,
                 skillPackageInstaller = skillPackageInstaller,
                 runAvailableSkillIds = skillContext.installedSkills.mapTo(mutableSetOf()) { it.id },
+                runSkillGroups = skillContext.groups,
                 pendingSkillConflict = pendingSkillConflict,
                 virtualDisplayEnabled = { currentPermissions().virtualDisplay },
             )
-            val routingExecutor = RoutingToolExecutor(
-                local = executor,
-                mcp = McpToolExecutor(mcpSnapshot),
+            val routingExecutor = PluginRoutingToolExecutor(
+                fileTarget = executor::fileToolTarget,
+                delegate = RoutingToolExecutor(local = executor, mcp = McpToolExecutor(mcpSnapshot)),
+                plugin = PluginToolExecutor(
+                    snapshot = pluginSnapshot.takeIf { request.operation == AgentRuntimeWire.OP_CHAT }
+                        ?: PluginToolRunSnapshot.EMPTY,
+                    sessionId = conversationId.orEmpty(),
+                ),
             )
             toolExecutor = routingExecutor
             toolsBinding = runController.register(routingExecutor::close)
             val gatedExecutor = AgentApprovalGate(
                 context = appContext,
+                mapleDive = mapleDive,
                 runId = request.runId,
                 controller = runController,
                 scheduled = scheduledRunContext != null,
@@ -332,6 +429,8 @@ internal class AgentRuntimeRunExecutor(
                 conversationId = conversationId,
                 taskPrompt = request.prompt,
                 delegate = routingExecutor,
+                screenConfirm = pluginSnapshot.screenConfirm.takeIf { request.operation == AgentRuntimeWire.OP_CHAT },
+                pluginToolLabel = { name -> pluginSnapshot.resolve(name)?.let { "${it.entry.title} · ${it.originalName}" } },
             )
             approvalGate = gatedExecutor
             timing.preparationFinished(skillContext.installedSkills.size)
@@ -395,13 +494,16 @@ internal class AgentRuntimeRunExecutor(
             val subagentExecutor = SubagentExecutor(
                 conversationKey = browserKey,
                 parentController = runController,
-                configProvider = {
+                modelListProvider = { offset ->
+                    AgentSubagentToolCatalog.modelPage(runBlocking { RuntimeConfigRepository.subagentModels() }, offset)
+                },
+                configProvider = { choice ->
                     val rawSubagentConfig = runBlocking {
-                        RuntimeConfigRepository.subagentRuntimeConfig(request.config)
+                        RuntimeConfigRepository.subagentRuntimeConfig(request.config, choice)
                     }
                     AgentRuntimePolicy.constrain(rawSubagentConfig, currentPermissions())
                 },
-                capabilitiesProvider = { AgentToolCapabilities.capture(appContext) },
+                capabilitiesProvider = { AgentToolCapabilities.capture(appContext, mapleDive) },
                 baseToolExecutor = gatedExecutor,
                 skillContext = skillContext,
                 memoryContext = memoryContext,
@@ -424,11 +526,11 @@ internal class AgentRuntimeRunExecutor(
                 context = appContext,
                 activeRunContext = scheduledRunContext,
             )
-            val imageGenEnabled = runBlocking {
+            val imageGenEnabled = Prefs.isToolEnabled(ImageGenToolCatalog.TOOL_NAME) &&
+                request.operation == AgentRuntimeWire.OP_CHAT && runBlocking {
                 runCatching { ImageGenSettingsRepository.settings().enabled }.getOrDefault(false)
-            } && Prefs.isToolEnabled(ImageGenToolCatalog.TOOL_NAME) &&
-                request.operation == AgentRuntimeWire.OP_CHAT
-            val isVoiceOverlay = request.handoff?.source == AgentRuntimeWire.ETA_VOICE_HANDOFF_SOURCE
+            }
+            val isVoiceOverlay = request.handoff?.isAssistantOverlay == true
             val imageGenToolExecutor = ImageGenToolExecutor(
                 context = appContext,
                 conversationId = conversationId,
@@ -436,9 +538,20 @@ internal class AgentRuntimeRunExecutor(
                 currentTurnUserImages = {
                     // 助手浮层自动采集的屏幕截图不属于用户授权附件，避免误传给第三方生图服务。
                     if (isVoiceOverlay) emptyList()
-                    else request.images.filterNot { it.preserveOriginal }
+                    else (runController.currentTurnUserImages ?: request.images).filterNot { it.preserveOriginal }
                 },
                 runController = runController,
+            )
+            // 手动压缩保留同一会话的工具前缀；实际问答只在聊天操作中执行。
+            val questionToolInCatalog = uiPayload != null && scheduledRunContext == null &&
+                supportsHistoryTool(request.operation)
+            val questionToolEnabled = questionToolInCatalog && request.operation == AgentRuntimeWire.OP_CHAT
+            // 交互图示只在有聊天界面的对话里出现；语音浮层、定时任务和子代理没有可交互的时间线。
+            val widgetToolInCatalog = questionToolInCatalog && !isVoiceOverlay
+            val widgetToolEnabled = widgetToolInCatalog && request.operation == AgentRuntimeWire.OP_CHAT
+            val widgetToolExecutor = InlineWidgetToolExecutor(
+                verifier = WebViewInlineWidgetVerifier(appContext),
+                cancelled = { runController.isCancelled },
             )
             val runTools = buildRunTools(
                 mcpTools = mcpTools,
@@ -451,8 +564,11 @@ internal class AgentRuntimeRunExecutor(
                 includeImageGenTool = imageGenEnabled,
                 includeTaskTools = taskToolExecutor != null,
                 includeGoalTools = goalToolsEnabled,
+                includeQuestionTool = questionToolInCatalog,
+                includeWidgetTool = widgetToolInCatalog,
+                pluginTools = JSONArray().also(pluginSnapshot::appendModelTools),
             )
-            val scheduledToolFilter: ((JSONArray) -> JSONArray)? =
+            val runToolFilter: ((JSONArray) -> JSONArray)? =
                 if (scheduledRunContext != null && !scheduledRunContext.capabilities.guiTools) {
                     { sourceTools ->
                         JSONArray().also { filtered ->
@@ -469,7 +585,33 @@ internal class AgentRuntimeRunExecutor(
                     null
                 }
             val runToolExecutor = AgentModelClient.ToolExecutor { call ->
-                if (call.name in ImageGenToolCatalog.names) {
+                if (mapleDive && call.name == MapleDivePlan.NAME) {
+                    MapleDivePlan.execute(
+                        call, gatedExecutor, allowFinish = runGoal == null,
+                        logger = AndroidAgentLogger,
+                        hasPendingSteering = { runController.hasPendingSteering },
+                        checkCancellation = runController::throwIfCancelled,
+                    )
+                } else if (call.name == UserQuestion.TOOL_NAME) {
+                    if (!questionToolEnabled || !Prefs.isToolEnabled(call.name)) {
+                        AgentModelClient.ToolResult(JSONObject().put("ok", false).put("code", "TOOL_NOT_AVAILABLE")
+                            .put("message", "ask_user is not available in this run").toString())
+                    } else {
+                        guiRun?.release()
+                        try {
+                            session.userQuestions.execute(call)
+                        } finally {
+                            io.github.mangi.eta.agent.phone.PhoneTaskMonitor.touch(request.runId)
+                        }
+                    }
+                } else if (call.name == InlineWidget.TOOL_NAME) {
+                    if (!widgetToolEnabled || !Prefs.isToolEnabled(call.name)) {
+                        AgentModelClient.ToolResult(JSONObject().put("ok", false).put("code", "TOOL_NOT_AVAILABLE")
+                            .put("message", "show_widget is not available in this run").toString())
+                    } else {
+                        widgetToolExecutor.execute(call)
+                    }
+                } else if (call.name in ImageGenToolCatalog.names) {
                     if (!Prefs.isToolEnabled(call.name)) {
                         AgentModelClient.ToolResult(
                             JSONObject()
@@ -561,7 +703,7 @@ internal class AgentRuntimeRunExecutor(
                     AgentRunCheckpointStore.saveTranscript(appContext, request.runId, transcript)
                     session.updateTranscript(transcript)
                 },
-                capabilitiesProvider = { AgentToolCapabilities.capture(appContext) },
+                capabilitiesProvider = { AgentToolCapabilities.capture(appContext, mapleDive) },
                 prompt = request.prompt,
                 assistantScreenContext = request.assistantScreenContext,
                 extraSystemContext = listOfNotNull(
@@ -569,7 +711,8 @@ internal class AgentRuntimeRunExecutor(
                     runCatching {
                         io.github.mangi.eta.agent.model.AgentSituationPrompt.build(
                             facts = io.github.mangi.eta.agent.model.AgentSituationPrompt.capture(appContext),
-                            fileTools = request.config.terminalTools,
+                            fileTools = request.config.terminalTools && (!mapleDive ||
+                                io.github.mangi.eta.agent.model.AgentFileReferencePromptCodec.parse(request.prompt).references.isNotEmpty()),
                             roleplay = roleplayContext != null,
                         )
                     }.getOrNull().takeIf { request.operation != AgentRuntimeWire.OP_REWRITE_REPLY },
@@ -580,10 +723,14 @@ internal class AgentRuntimeRunExecutor(
                         request.config.ultraMode && request.config.subagentTools &&
                             !NativeUltraEffort.declared(request.config)
                     },
-                    AgentTaskPrompts.toolGuidance(goalTools = goalToolsEnabled).takeIf { taskToolExecutor != null },
+                    AgentTaskPrompts.toolGuidance(goalTools = goalToolsEnabled).takeIf {
+                        taskToolExecutor != null && (!mapleDive || runGoal != null)
+                    },
                     runGoal?.let(AgentTaskPrompts::goalContext),
                 ).filter(String::isNotBlank).joinToString(separator = "\n\n"),
-                toolFilter = scheduledToolFilter,
+                mapleDive = mapleDive,
+                logger = AndroidAgentLogger,
+                toolFilter = runToolFilter,
                 goalContinuation = goalContinuation,
                 // 只有普通对话轮次接收后台子代理结果；其他操作不开放子代理工具。
                 backgroundWork = subagentExecutor.takeIf { request.operation == AgentRuntimeWire.OP_CHAT },
@@ -592,8 +739,19 @@ internal class AgentRuntimeRunExecutor(
                 history = request.history,
                 runController = runController,
                 skillContext = skillContext,
+                pluginContext = pluginContext,
+                skillReferences = if (request.operation == AgentRuntimeWire.OP_CHAT && scheduledRunContext == null) {
+                    val references = localSkills.copy(installedSkills = localSkills.installedSkills + pluginContext?.available(user = true).orEmpty())
+                    SkillReferenceProjection(references, { pluginContext?.stillAvailable(it) != false }) { entry ->
+                        if (entry.source.startsWith("plugin:")) pluginContext?.load(entry, user = true)
+                        else skillLoader.load(entry, "用户在对话中引用 Skill")
+                    }
+                } else null,
+                mcpReferences = if (request.operation == AgentRuntimeWire.OP_CHAT && scheduledRunContext == null) {
+                    io.github.mangi.eta.agent.mcp.McpReferenceProjection(mcpSnapshot)
+                } else null,
                 memoryContext = memoryContext,
-                additionalTools = AgentApprovalGate.extendTools(appContext, runTools),
+                additionalTools = AgentApprovalGate.extendTools(appContext, runTools, mapleDive),
                 executionContext = executor.terminalExecutionContext,
             ) { event ->
                 timing.accept(event)
@@ -611,11 +769,13 @@ internal class AgentRuntimeRunExecutor(
                 ok = true,
                 content = completedResponse.content,
                 reasoningContent = completedResponse.reasoningContent,
+                showCaption = completedResponse.showCaption,
                 transcript = completedResponse.transcript,
                 contextSnapshot = completedResponse.contextSnapshot?.copy(operationId = request.runId),
                 operation = request.operation,
                 rewriteTargetMessageId = request.rewriteTargetMessageId,
             )
+            }
         } catch (throwable: Throwable) {
             // 失败时历史是否完整落盘不确定，放弃固定的记忆快照；记忆未变时重新注入的内容逐字节相同。
             ConversationMemoryPins.forget(memoryConversationId)
@@ -669,6 +829,7 @@ internal class AgentRuntimeRunExecutor(
                 contextSnapshot = modelFailure?.contextSnapshot?.copy(operationId = request.runId) ?: session.contextSnapshot,
                 operation = request.operation,
                 rewriteTargetMessageId = request.rewriteTargetMessageId,
+                isImageGeneration = request.config.isImageGeneration,
             )
         } finally {
             subagentRunExecutor?.let { executor ->
@@ -778,9 +939,15 @@ internal class AgentRuntimeRunExecutor(
             includeImageGenTool: Boolean = false,
             includeTaskTools: Boolean = false,
             includeGoalTools: Boolean = false,
+            includeQuestionTool: Boolean = false,
+            includeWidgetTool: Boolean = false,
+            pluginTools: JSONArray = JSONArray(),
         ): JSONArray = JSONArray(mcpTools.toString()).also { tools ->
+            for (index in 0 until pluginTools.length()) tools.put(JSONObject(pluginTools.getJSONObject(index).toString()))
             if (subagentAllowed) AgentSubagentToolCatalog.appendSchemas(tools)
             if (includeHistoryTool) tools.put(AgentConversationToolCatalog.schema())
+            if (includeQuestionTool && isToolEnabled(UserQuestion.TOOL_NAME)) tools.put(AgentQuestionToolCatalog.schema())
+            if (includeWidgetTool && isToolEnabled(InlineWidget.TOOL_NAME)) tools.put(InlineWidgetToolCatalog.schema())
             if (includeTaskTools) AgentTaskToolCatalog.appendPlanTool(tools)
             if (includeTaskTools && includeGoalTools) AgentTaskToolCatalog.appendGoalTools(tools)
             if (includeScheduledManageTool) ScheduledTaskToolCatalog.appendManageTool(tools)

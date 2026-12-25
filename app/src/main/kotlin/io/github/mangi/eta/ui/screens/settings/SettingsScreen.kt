@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.JoinLeft
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
@@ -84,10 +85,14 @@ import io.github.mangi.eta.ui.components.maple.StatusText
 import io.github.mangi.eta.ui.components.maple.SteppedSliderPreference
 import io.github.mangi.eta.ui.components.maple.rememberMapleHaptics
 import io.github.mangi.eta.ui.components.maple.settingsGroupItems
+import io.github.mangi.eta.ui.components.maple.settingsGroup
 import io.github.mangi.eta.ui.navigation.AppRoute
 import io.github.mangi.eta.ui.navigation.SettingsCategory
 import io.github.mangi.eta.ui.screens.account.mapleAccountSummary
 import io.github.mangi.eta.ui.screens.permissions.attentionCountOrNull
+import io.github.mangi.eta.ui.screens.plugins.PluginSettingsContributions
+import io.github.mangi.eta.ui.components.plugin.PluginActionHost
+import io.github.mangi.eta.ui.screens.plugins.rememberPluginSettingsTargets
 import io.github.mangi.eta.ui.screens.terminal.linuxEnvironmentSummary
 import io.github.mangi.eta.ui.state.EnhancementSettingsHistory
 import kotlinx.coroutines.CancellationException
@@ -172,7 +177,17 @@ internal fun SettingsScreen(
     onNavigate: (AppRoute) -> Unit,
     onBack: () -> Unit,
 ) {
+    PluginActionHost { SettingsHomeContent(context, onNavigate, onBack) }
+}
+
+@Composable
+private fun SettingsHomeContent(
+    context: Context,
+    onNavigate: (AppRoute) -> Unit,
+    onBack: () -> Unit,
+) {
     val host = rememberSettingsPageHost(context)
+    val pluginSettings = rememberPluginSettingsTargets(setOf("ai", "appearance", "general"))
     val coroutineScope = host.scope
     val haptics = rememberMapleHaptics()
 
@@ -204,7 +219,9 @@ internal fun SettingsScreen(
     val preferenceSnapshot = host.snapshot
     val defaultThinkingEnabled = preferenceSnapshot.defaultThinkingEnabled
     val savedDefaultEffort = preferenceSnapshot.defaultEffort
-    val modelProjection by rememberSettingsModelProjection(providers, selectedProviderId, selectedModelId)
+    val modelProjection by rememberSettingsModelProjection(
+        providers, selectedProviderId, selectedModelId, includeImageModels = true,
+    )
     val pickerState = modelProjection.picker
     val effectiveCapabilities = modelProjection.pickerCapabilities
     val effortOptions = remember(effectiveCapabilities) {
@@ -270,7 +287,11 @@ internal fun SettingsScreen(
     var modelSheetSession by remember { mutableIntStateOf(0) }
     val hasSelectableModels = pickerState.providerGroups.isNotEmpty() || pickerState.selectedKeyMissing != null
     val defaultModelSummary = pickerState.selectedModel?.displayName?.let { name ->
-        pickerState.selectedKeyMissing?.let { stringResource(R.string.maple_model_key_missing_summary, name, it.providerName) }
+        pickerState.selectedKeyMissing?.let {
+            val providerName = BuiltinProviders.defaultNameRes(it.providerId, it.providerName)
+                ?.let { nameRes -> stringResource(nameRes) } ?: it.providerName
+            stringResource(R.string.maple_model_key_missing_summary, name, providerName)
+        }
             ?: name
     } ?: selectedModel?.displayName?.takeIf { !pickerState.isLoaded } ?: stringResource(R.string.settings_model_not_selected)
     val onDefaultModelSelect: (String?) -> Unit = { modelId ->
@@ -325,7 +346,9 @@ internal fun SettingsScreen(
                         followOption = null,
                         onSelectModel = onDefaultModelSelect,
                         // 与对话页的模型面板一致：列表里有 Maple_AI 时可在这里切换分组。
-                        header = { MapleGroupSwitcher(providerGroups = pickerState.providerGroups) },
+                        header = { groups -> MapleGroupSwitcher(providerGroups = groups) },
+                        // 与对话页一致：可在面板里切换服务商，默认停在当前模型所在的服务商。
+                        providerTabs = true,
                         onFixKey = { providerId ->
                             showModelSheet = false
                             onNavigate(AppRoute.ModelProviderDetail(providerId))
@@ -435,6 +458,11 @@ internal fun SettingsScreen(
                 )
             }
         }
+        if (pluginSettings.isNotEmpty()) {
+            settingsGroup(key = "plugin_settings", titleRes = R.string.maple_plugin_settings_contributions) {
+                PluginSettingsContributions(pluginSettings)
+            }
+        }
     }
 }
 
@@ -473,7 +501,25 @@ internal fun SettingsCategoryScreen(
     onNavigate: (AppRoute) -> Unit,
     onBack: () -> Unit,
 ) {
+    PluginActionHost { SettingsCategoryContent(category, context, onNavigate, onBack) }
+}
+
+@Composable
+private fun SettingsCategoryContent(
+    category: SettingsCategory,
+    context: Context,
+    onNavigate: (AppRoute) -> Unit,
+    onBack: () -> Unit,
+) {
     val host = rememberSettingsPageHost(context)
+    val pluginSettings = rememberPluginSettingsTargets(
+        when (category) {
+            SettingsCategory.Extensions -> setOf("plugins")
+            SettingsCategory.Tools -> setOf("host")
+            SettingsCategory.PhoneSystem -> setOf("phone")
+            else -> emptySet()
+        },
+    )
     // 权限待处理数只有“手机与系统”分类用得到。
     val permissionSummary = if (category == SettingsCategory.PhoneSystem) {
         permissionAttentionCount(context)?.let { count ->
@@ -502,6 +548,11 @@ internal fun SettingsCategoryScreen(
                     permissionSummary = permissionSummary,
                     onNavigate = onNavigate,
                 )
+            }
+        }
+        if (pluginSettings.isNotEmpty()) {
+            settingsGroup(key = "plugin_settings", titleRes = R.string.maple_plugin_settings_contributions) {
+                PluginSettingsContributions(pluginSettings)
             }
         }
     }
@@ -612,6 +663,14 @@ private fun SettingsCategoryRow(
                 onClick = { onNavigate(AppRoute.McpServers) },
             )
         }
+        "plugins" -> {
+            MapleArrowPreference(
+                title = stringResource(R.string.maple_plugin_settings_title),
+                summary = stringResource(R.string.maple_plugin_settings_entry_summary),
+                icon = Icons.Rounded.Extension,
+                onClick = { onNavigate(AppRoute.Plugins) },
+            )
+        }
         "subagents" -> {
             MapleArrowPreference(
                 title = stringResource(R.string.ui_misc_route_subagents),
@@ -674,7 +733,7 @@ private fun SettingsCategoryRow(
             MapleArrowPreference(
                 title = stringResource(R.string.route_terminal),
                 icon = Icons.Rounded.Terminal,
-                onClick = { onNavigate(AppRoute.Terminal) },
+                onClick = { onNavigate(AppRoute.Terminal()) },
             )
         }
         "linux_environment" -> {
@@ -698,16 +757,20 @@ private fun SettingsCategoryRow(
                 onClick = { onNavigate(AppRoute.PhoneControl()) },
             )
         }
+        "maple_dive" -> {
+            MapleArrowPreference(
+                title = stringResource(R.string.maple_dive_title),
+                summary = stringResource(R.string.maple_dive_settings_summary),
+                icon = Icons.Rounded.Layers,
+                onClick = { onNavigate(AppRoute.MapleDive) },
+            )
+        }
         "virtual_display" -> {
-            SwitchPref(
-                context = host.context,
-                prefs = host.agentPrefs,
+            MapleArrowPreference(
                 title = stringResource(R.string.settings_virtual_display_title),
-                key = Prefs.Keys.AGENT_VIRTUAL_DISPLAY_ENABLED,
+                summary = stringResource(R.string.maple_virtual_summary),
                 icon = Icons.Rounded.PictureInPictureAlt,
-                history = host.history,
-                writeScope = host.scope,
-                writeMutex = host.writes,
+                onClick = { onNavigate(AppRoute.PhoneControl(io.github.mangi.eta.ui.screens.phone.PhonePages.VIRTUAL_DISPLAY)) },
             )
         }
         "system_entry" -> {

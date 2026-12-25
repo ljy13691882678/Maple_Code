@@ -1,13 +1,14 @@
 package io.github.mangi.eta.agent.approval
 
 import io.github.mangi.eta.agent.mcp.isMcpToolName
+import io.github.mangi.eta.agent.plugin.isPluginToolName
 import org.json.JSONObject
 
 /** 工具调用到确认类别的映射；不依赖 Android，便于单元测试。 */
 internal object ApprovalClassifier {
     data class Classified(val category: ApprovalCategory, val phoneKind: PhoneActionKind? = null)
 
-    private val OBSERVE = setOf("observe_screen", "get_clipboard", "set_clipboard", "release_gui")
+    private val OBSERVE = setOf("observe_screen", "runtime_inspect", "get_clipboard", "set_clipboard", "release_gui")
     private val WAIT = setOf("wait", "wait_for_text", "wait_for_package", "present_to_user")
     private val OPEN_APP = setOf("launch_app", "open_uri")
     private val TAP = setOf("tap", "tap_area", "tap_element", "long_press", "long_press_element")
@@ -31,7 +32,7 @@ internal object ApprovalClassifier {
             }
             name == "terminal_job" || name == "terminal_daemon" ->
                 if (args.optString("action") == "start") Classified(ApprovalCategory.TERMINAL) else null
-            isMcpToolName(name) -> Classified(ApprovalCategory.MCP)
+            isMcpToolName(name) || isPluginToolName(name) -> Classified(ApprovalCategory.MCP)
             isCustomLinuxTool(name) -> Classified(ApprovalCategory.TERMINAL)
             else -> null
         }

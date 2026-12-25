@@ -1,5 +1,6 @@
 package io.github.mangi.eta.ui.screens.terminal
 
+import androidx.compose.animation.core.updateTransition
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -22,17 +24,19 @@ import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
@@ -51,6 +55,9 @@ import io.github.mangi.eta.ui.state.UserTerminalStore
 import io.github.mangi.eta.ui.components.EtaMonospace
 import io.github.mangi.eta.ui.components.maple.MapleCrossfade
 import io.github.mangi.eta.ui.components.maple.MapleLoadingState
+import io.github.mangi.eta.ui.components.plugin.PluginTerminalActions
+import io.github.mangi.eta.ui.components.captureGlassBackdrop
+import io.github.mangi.eta.ui.components.rememberGlassBackdrop
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -63,6 +70,8 @@ internal fun TerminalEntryScreen(
     terminalStore: UserTerminalStore,
     consoleStore: ConsoleStore,
     onOpenEnvironment: () -> Unit,
+    initialCwd: String? = null,
+    initialInput: String? = null,
 ) {
     val ptySupportedFlow = remember(consoleStore) {
         consoleStore.uiState.map { it.ptySupported }.distinctUntilChanged()
@@ -71,7 +80,10 @@ internal fun TerminalEntryScreen(
     val ptySupported by ptySupportedFlow.collectAsStateWithLifecycle(
         initialValue = initialPtySupported,
     )
-    var consoleMode by rememberSaveable { mutableStateOf(true) }
+    val hasInitialParams = initialCwd != null || initialInput != null
+    var consoleMode by rememberSaveable { mutableStateOf(!hasInitialParams) }
+    var initialParamsHandled by rememberSaveable { mutableStateOf(!hasInitialParams) }
+    var initialSessionOpened by rememberSaveable { mutableStateOf(false) }
     var environmentReady by remember(terminalStore, consoleStore) { mutableStateOf(initialPtySupported != null) }
     val scope = rememberCoroutineScope()
     // 入口统一刷新，两个终端页面不再各自重复探测；首次真实状态就绪后才创建会话。
@@ -85,9 +97,15 @@ internal fun TerminalEntryScreen(
         }
         onStopOrDispose { refresh.cancel() }
     }
+    LaunchedEffect(environmentReady, initialCwd, initialInput) {
+        if (environmentReady && !initialParamsHandled) {
+            initialSessionOpened = terminalStore.openInputSession(initialCwd)
+            initialParamsHandled = true
+        }
+    }
     when {
         // 冷进入只等待终端所需的真实配置；热进入立即复用会话，刷新在后台进行。
-        !environmentReady || ptySupported == null -> Box(
+        !environmentReady || ptySupported == null || !initialParamsHandled -> Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(MiuixTheme.colorScheme.surface),
@@ -104,6 +122,7 @@ internal fun TerminalEntryScreen(
         else -> UserTerminalScreen(
             store = terminalStore,
             onOpenEnvironment = onOpenEnvironment,
+            initialInput = initialInput.takeIf { initialSessionOpened },
             onOpenConsole = if (ptySupported == true) {
                 { consoleMode = true }
             } else {
@@ -143,6 +162,7 @@ internal fun ConsoleScreen(
     var showTasks by remember { mutableStateOf(false) }
     var showSessions by remember { mutableStateOf(false) }
     var composing by remember { mutableStateOf("") }
+    var followTrigger by remember { mutableIntStateOf(0) }
     val modifierKeys = remember { ConsoleModifierKeys() }
     val keyboard = remember { ConsoleKeyboardController() }
     val keyboardVisible = WindowInsets.isImeVisible
@@ -152,10 +172,12 @@ internal fun ConsoleScreen(
     val inputSink = remember(store, modifierKeys) {
         object : ConsoleInputSink {
             override fun onText(text: String, modifiers: TerminalModifiers) {
+                followTrigger += 1
                 store.sendText(text, modifierKeys.consume(modifiers))
             }
 
             override fun onKey(key: TerminalKey, modifiers: TerminalModifiers) {
+                followTrigger += 1
                 store.sendKey(key, modifierKeys.consume(modifiers))
             }
 
@@ -163,6 +185,18 @@ internal fun ConsoleScreen(
                 composing = text
             }
         }
+    }
+    val terminalChanged = stringResource(R.string.maple_plugin_seams_terminal_changed)
+    val pluginInsert: (String) -> Unit = remember(store, state.activeSessionId, terminalChanged) {
+        val sessionId = state.activeSessionId
+        val insert: (String) -> Unit = { text ->
+            val current = store.uiState.value
+            check(sessionId != null && current.activeSessionId == sessionId && current.connected && !current.exited) {
+                terminalChanged
+            }
+            store.paste(text)
+        }
+        insert
     }
     LaunchedEffect(keyboard) { keyboard.show() }
     val themeForeground = MiuixTheme.colorScheme.onSurface
@@ -192,9 +226,16 @@ internal fun ConsoleScreen(
             modeTarget = TerminalModeTarget.BLOCKS,
             onSwitchMode = onExitConsole,
         )
+        PluginTerminalActions(
+            terminalId = state.activeSessionId.orEmpty(),
+            cwd = null,
+            enabled = state.connected && !state.exited,
+            onInsert = pluginInsert,
+        )
         LiveConsoleGrid(
             store = store,
             composing = composing,
+            followTrigger = followTrigger,
             onGridSize = { cols, rows -> store.open(state.environment, cols, rows) },
             onReconnect = store::reconnect,
             onOpenEnvironment = onOpenEnvironment,
@@ -219,7 +260,10 @@ internal fun ConsoleScreen(
                     val clip = clipboard.getClipEntry()?.clipData ?: return@launch
                     val text = (0 until clip.itemCount)
                         .joinToString("") { clip.getItemAt(it).coerceToText(context) }
-                    if (text.isNotEmpty()) store.paste(text)
+                    if (text.isNotEmpty()) {
+                        followTrigger += 1
+                        store.paste(text)
+                    }
                 }
             },
             onToggleKeyboard = { if (keyboardVisible) keyboard.hide() else keyboard.show() },
@@ -265,6 +309,7 @@ private const val RESIZE_SETTLE_MS = 120L
 private fun LiveConsoleGrid(
     store: ConsoleStore,
     composing: String,
+    followTrigger: Int,
     onGridSize: (cols: Int, rows: Int) -> Unit,
     onReconnect: () -> Unit,
     onOpenEnvironment: () -> Unit,
@@ -274,6 +319,7 @@ private fun LiveConsoleGrid(
     ConsoleGrid(
         state = state,
         composing = composing,
+        followTrigger = followTrigger,
         onGridSize = onGridSize,
         onReconnect = onReconnect,
         onOpenEnvironment = onOpenEnvironment,
@@ -285,6 +331,7 @@ private fun LiveConsoleGrid(
 private fun ConsoleGrid(
     state: ConsoleUiState,
     composing: String,
+    followTrigger: Int,
     onGridSize: (cols: Int, rows: Int) -> Unit,
     onReconnect: () -> Unit,
     onOpenEnvironment: () -> Unit,
@@ -316,41 +363,57 @@ private fun ConsoleGrid(
         }
 
         val frame = state.frame
-        val listState = rememberLazyListState()
-        val atBottom by remember {
-            derivedStateOf {
-                val layoutInfo = listState.layoutInfo
-                val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: Int.MAX_VALUE
-                lastVisible >= layoutInfo.totalItemsCount - 1
+        val disconnected = state.exited || state.failMessage != null
+        key(state.activeSessionId) {
+            val listState = rememberLazyListState(
+                initialFirstVisibleItemIndex = frame.lines.lastIndex.coerceAtLeast(0),
+            )
+            val autoFollow = rememberTerminalAutoFollow(listState = listState, contentKey = frame)
+            LaunchedEffect(followTrigger) {
+                if (followTrigger > 0) {
+                    autoFollow.snapToBottom()
+                }
             }
-        }
-        LaunchedEffect(state.activeSessionId, frame.lines.size, frame.lines.lastOrNull()?.id) {
-            if (atBottom && frame.lines.isNotEmpty()) {
-                listState.scrollToItem(frame.lines.lastIndex)
+            val listBackdrop = rememberGlassBackdrop()
+            val scrollButtonTransition = updateTransition(
+                targetState = autoFollow.showScrollToBottom && !disconnected,
+                label = "consoleGridScrollToBottom",
+            )
+            val buttonActive = scrollButtonTransition.currentState || scrollButtonTransition.targetState
+            val cursorLineIndex = frame.lines.size - frame.screenRows + frame.cursorRow
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .nestedScroll(autoFollow.nestedScrollConnection)
+                    .captureGlassBackdrop(if (buttonActive) listBackdrop else null),
+                contentPadding = PaddingValues(horizontal = GRID_HORIZONTAL_PADDING),
+            ) {
+                itemsIndexed(
+                    items = frame.lines,
+                    key = { _, line -> line.id },
+                    contentType = { _, _ -> "console-line" },
+                ) { index, line ->
+                    val onCursorLine = state.connected && index == cursorLineIndex
+                    ConsoleGridLine(
+                        line = line,
+                        cursorCol = if (onCursorLine && frame.cursorVisible) frame.cursorCol else null,
+                        composing = if (onCursorLine) composing else "",
+                        composingCol = frame.cursorCol,
+                        palette = palette,
+                        metrics = metrics,
+                        glyphs = glyphs,
+                    )
+                }
             }
-        }
-        val cursorLineIndex = frame.lines.size - frame.screenRows + frame.cursorRow
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(horizontal = GRID_HORIZONTAL_PADDING),
-        ) {
-            itemsIndexed(
-                items = frame.lines,
-                key = { _, line -> line.id },
-                contentType = { _, _ -> "console-line" },
-            ) { index, line ->
-                val onCursorLine = state.connected && index == cursorLineIndex
-                ConsoleGridLine(
-                    line = line,
-                    cursorCol = if (onCursorLine && frame.cursorVisible) frame.cursorCol else null,
-                    composing = if (onCursorLine) composing else "",
-                    composingCol = frame.cursorCol,
-                    palette = palette,
-                    metrics = metrics,
-                    glyphs = glyphs,
-                )
-            }
+            TerminalScrollToBottomButton(
+                transition = scrollButtonTransition,
+                backdrop = listBackdrop,
+                onClick = { autoFollow.scrollToBottom(animate = true) },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 12.dp),
+            )
         }
 
         // 会话断开或失败的遮罩淡入淡出；过渡期间按进入时的文案渲染，不随新状态跳字。

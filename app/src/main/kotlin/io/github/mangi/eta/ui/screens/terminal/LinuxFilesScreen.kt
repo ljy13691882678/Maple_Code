@@ -1,5 +1,6 @@
 package io.github.mangi.eta.ui.screens.terminal
 
+import io.github.mangi.eta.ui.components.MapleIcons
 import android.content.Context
 import android.text.format.Formatter
 import androidx.compose.foundation.layout.Arrangement
@@ -55,6 +56,7 @@ import io.github.mangi.eta.ui.components.maple.SettingsGroupCard
 import io.github.mangi.eta.ui.components.maple.SettingsIcon
 import io.github.mangi.eta.ui.components.maple.mapleAnimateItem
 import io.github.mangi.eta.ui.components.maple.rememberMapleHaptics
+import io.github.mangi.eta.ui.components.plugin.PluginFileActions
 import io.github.mangi.eta.ui.components.rememberDraftTextFieldState
 import io.github.mangi.eta.ui.navigation.AppRoute
 import io.github.mangi.eta.ui.screens.files.FileInspectorCopyAction
@@ -70,8 +72,6 @@ import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.glass.GlassDialog
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.glass.Edit
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 @Composable
@@ -238,7 +238,7 @@ internal fun LinuxFilesScreen(
         actions = {
             if (openFilePath != null && !editing && openText != null && !openText.truncated) {
                 TopBarActionButton(
-                    icon = MiuixIcons.Glass.Edit,
+                    icon = MapleIcons.Edit,
                     contentDescription = stringResource(R.string.action_edit),
                     onClick = {
                         draft = openText.content
@@ -301,6 +301,11 @@ internal fun LinuxFilesScreen(
             openFilePath != null -> {
                 item(key = "viewer-path") {
                     PathBar(openFilePath.orEmpty(), modifier = mapleAnimateItem())
+                }
+                if (!editing && (fileResult is LinuxFileExplorer.ReadResult.Text || fileResult == LinuxFileExplorer.ReadResult.Binary)) {
+                    item(key = "viewer-plugin-actions") {
+                        PluginFileActions(path = openFilePath.orEmpty(), modifier = mapleAnimateItem())
+                    }
                 }
                 when (val result = fileResult) {
                     is LinuxFileExplorer.ReadResult.Text -> if (editing) {
@@ -396,6 +401,11 @@ internal fun LinuxFilesScreen(
                     PathBar(currentPath, modifier = mapleAnimateItem())
                 }
                 val currentEntries = entries
+                if (currentEntries != null && listError == null) {
+                    item(key = "directory-plugin-actions") {
+                        PluginFileActions(path = currentPath, isDirectory = true, modifier = mapleAnimateItem())
+                    }
+                }
                 val hasParent = currentPath != "/"
                 if (hasParent) {
                     item(key = "..") {

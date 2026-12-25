@@ -1,5 +1,6 @@
 package io.github.mangi.eta.ui.app
 
+import io.github.mangi.eta.ui.components.MapleIcons
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
@@ -39,12 +40,21 @@ import io.github.mangi.eta.ui.components.AdaptiveTopAppBar
 import io.github.mangi.eta.ui.components.AgentTopBarChatHeader
 import io.github.mangi.eta.ui.components.ChatImagePreviewHost
 import io.github.mangi.eta.ui.components.pane.ConversationSidePaneScaffold
+import io.github.mangi.eta.ui.components.plugin.LocalPluginComposerAvailable
+import io.github.mangi.eta.ui.components.plugin.LocalPluginChatCommands
+import io.github.mangi.eta.ui.components.plugin.LocalPluginCommand
+import io.github.mangi.eta.ui.components.plugin.LocalPluginSession
+import io.github.mangi.eta.ui.components.plugin.PluginActionHost
+import io.github.mangi.eta.ui.components.plugin.PluginChatCommandDispatcher
+import io.github.mangi.eta.ui.components.plugin.PluginChatHeaderActions
 import io.github.mangi.eta.ui.components.LocalChatImagePreviewer
 import io.github.mangi.eta.ui.components.RoleplayChatUi
 import io.github.mangi.eta.ui.components.TopBarBackButton
 import io.github.mangi.eta.ui.components.TopBarBackdrop
 import io.github.mangi.eta.ui.components.TopLayer
 import io.github.mangi.eta.ui.components.captureGlassBackdrop
+import io.github.mangi.eta.ui.components.chat.ChatGlassWallpaper
+import io.github.mangi.eta.ui.components.chat.LocalChatGlassWallpaper
 import io.github.mangi.eta.ui.components.currentGlassOverlayBackdrop
 import io.github.mangi.eta.ui.components.pageContainerColor
 import io.github.mangi.eta.ui.components.progressiveTopBarBackdrop
@@ -57,29 +67,20 @@ import io.github.mangi.eta.ui.model.ConversationPaneUiState
 import io.github.mangi.eta.ui.model.ConversationSummaryUi
 import io.github.mangi.eta.ui.navigation.AppRoute
 import io.github.mangi.eta.ui.screens.settings.titleRes
+import io.github.mangi.eta.ui.theme.ChatHeaderButton
 import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.ScrollBehavior
 import top.yukonga.miuix.kmp.blur.Backdrop
-import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
-import top.yukonga.miuix.kmp.glass.GlassIconButton
 import top.yukonga.miuix.kmp.glass.GlassPopupItem
 import top.yukonga.miuix.kmp.glass.GlassTopAppBarDefaults
 import top.yukonga.miuix.kmp.glass.GlassTransformPopup
 import top.yukonga.miuix.kmp.glass.glassPopupAnchor
 import top.yukonga.miuix.kmp.glass.glassPopupAnchorContent
 import top.yukonga.miuix.kmp.glass.rememberGlassPopupAnchor
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.glass.Computer
-import top.yukonga.miuix.kmp.icon.glass.GlobalVpn
-import top.yukonga.miuix.kmp.icon.glass.More
-import top.yukonga.miuix.kmp.icon.glass.NewMessage
-import top.yukonga.miuix.kmp.icon.glass.Sidebar
-import top.yukonga.miuix.kmp.icon.glass.VolumeOff
-import top.yukonga.miuix.kmp.icon.glass.VolumeUp
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
@@ -162,11 +163,13 @@ internal fun AgentAppShell(
                         isHomeStreaming = isHomeStreaming,
                         onHomeModelSelected = onHomeModelSelected,
                         onOpenCharacter = onOpenCharacter,
-                        // 没有可用模型、或选中模型的服务商没填 Key 时：直接打开那个服务商，否则去服务商列表。
+                        // 一个可用模型都没有时去服务商列表，由用户自己选；
+                        // 已有可用模型、只是选中的那个缺 Key 时，直接打开它的服务商。
                         onSetupModels = {
-                            val pending = homeModelPickerState?.pendingKeyProvider
-                                ?: homeModelPickerState?.selectedKeyMissing
-                            if (pending != null) onOpenModelProvider(pending.providerId) else onOpenModelProviders()
+                            val missing = homeModelPickerState
+                                ?.takeIf { it.pendingKeyProvider == null }
+                                ?.selectedKeyMissing
+                            if (missing != null) onOpenModelProvider(missing.providerId) else onOpenModelProviders()
                         },
                     )
                 }
@@ -190,6 +193,7 @@ internal fun AgentAppShell(
 
     val shellContent: @Composable () -> Unit = {
         if (conversationPaneState != null && currentRoute is AppRoute.Home) {
+            val wallpaper = ChatGlassWallpaper()
             ConversationSidePaneScaffold(
                 state = conversationPaneState,
                 visible = isConversationPaneOpen,
@@ -215,7 +219,14 @@ internal fun AgentAppShell(
                 hasPermissionAttention = hasPermissionAttention,
                 onOpenConversationGroups = onOpenConversationGroups,
             ) {
-                pageContent()
+                val pluginCommands = remember { PluginChatCommandDispatcher() }
+                CompositionLocalProvider(
+                    LocalChatGlassWallpaper provides wallpaper,
+                    LocalPluginSession provides conversationPaneState.selectedConversationId.orEmpty(),
+                    LocalPluginChatCommands provides pluginCommands,
+                    LocalPluginCommand provides pluginCommands::dispatch,
+                    content = pageContent,
+                )
             }
         } else {
             pageContent()
@@ -300,11 +311,12 @@ private fun HomeTopBar(
     val bandBrush = remember(surfaceColor) { GlassTopAppBarDefaults.bandBrush(surfaceColor) }
     var backgroundCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     val progressiveBackdrop = if (progressiveSource != null) {
-        rememberLayerBackdrop {
-            val coordinates = backgroundCoordinates?.takeIf { it.isAttached }
-            with(progressiveSource) { drawBackdrop(this@rememberLayerBackdrop, coordinates) }
-            drawContent()
-        }
+        rememberLayerBackdrop(
+            onDrawUnderlay = {
+                val coordinates = backgroundCoordinates?.takeIf { it.isAttached }
+                with(progressiveSource) { drawBackdrop(this@rememberLayerBackdrop, coordinates) }
+            },
+        )
     } else {
         null
     }
@@ -312,7 +324,7 @@ private fun HomeTopBar(
     val captureModifier = if (progressiveBackdrop != null) {
         Modifier
             .onGloballyPositioned { backgroundCoordinates = it }
-            .layerBackdrop(progressiveBackdrop)
+            .captureGlassBackdrop(progressiveBackdrop)
     } else {
         Modifier
     }
@@ -336,12 +348,12 @@ private fun HomeTopBar(
                 .padding(horizontal = GlassTopAppBarDefaults.HorizontalPadding),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            GlassIconButton(
+            ChatHeaderButton(
                 onClick = rememberHapticClick(onOpenConversationPane),
                 backdrop = buttonBackdrop,
             ) {
                 Icon(
-                    imageVector = MiuixIcons.Glass.Sidebar,
+                    imageVector = MapleIcons.Sidebar,
                     modifier = Modifier.size(28.dp),
                     tint = MiuixTheme.colorScheme.onSurface,
                     contentDescription = stringResource(R.string.action_conversation_history),
@@ -354,6 +366,12 @@ private fun HomeTopBar(
                 contentAlignment = Alignment.Center,
             ) {
                 centerContent()
+            }
+            CompositionLocalProvider(
+                LocalGlassPageBackdrop provides backdrop,
+                LocalPluginComposerAvailable provides true,
+            ) {
+                PluginActionHost { PluginChatHeaderActions(backdrop = buttonBackdrop) }
             }
             TopBarOverflowMenu(
                 backdrop = buttonBackdrop,
@@ -392,7 +410,7 @@ private fun TopBarOverflowMenu(
     val overlayBackdrop = currentGlassOverlayBackdrop() ?: backdrop
     val openMenu = rememberHapticClick { showMenu = true }
 
-    GlassIconButton(
+    ChatHeaderButton(
         onClick = openMenu,
         backdrop = backdrop,
         modifier = Modifier.glassPopupAnchor(
@@ -402,7 +420,7 @@ private fun TopBarOverflowMenu(
         ),
     ) {
         Icon(
-            imageVector = MiuixIcons.Glass.More,
+            imageVector = MapleIcons.More,
             modifier = Modifier
                 .size(28.dp)
                 .glassPopupAnchorContent(moreAnchor),
@@ -420,7 +438,7 @@ private fun TopBarOverflowMenu(
                 backdrop = overlayBackdrop,
                 anchorContent = {
                     Icon(
-                        imageVector = MiuixIcons.Glass.More,
+                        imageVector = MapleIcons.More,
                         contentDescription = null,
                         modifier = Modifier.size(28.dp),
                         tint = MiuixTheme.colorScheme.onSurface,
@@ -429,7 +447,7 @@ private fun TopBarOverflowMenu(
             ) {
                 GlassPopupItem(
                     text = newConversationText,
-                    icon = MiuixIcons.Glass.NewMessage,
+                    icon = MapleIcons.NewMessage,
                     onClick = {
                         showMenu = false
                         onNewConversation()
@@ -437,7 +455,7 @@ private fun TopBarOverflowMenu(
                 )
                 GlassPopupItem(
                     text = openTerminalText,
-                    icon = MiuixIcons.Glass.Computer,
+                    icon = MapleIcons.Computer,
                     onClick = {
                         showMenu = false
                         onOpenTerminal()
@@ -445,7 +463,7 @@ private fun TopBarOverflowMenu(
                 )
                 GlassPopupItem(
                     text = openBrowserText,
-                    icon = MiuixIcons.Glass.GlobalVpn,
+                    icon = MapleIcons.GlobalVpn,
                     onClick = {
                         showMenu = false
                         onOpenBrowser()
@@ -454,7 +472,7 @@ private fun TopBarOverflowMenu(
                 if (hasSpeechPlayback) {
                     GlassPopupItem(
                         text = autoReadText,
-                        icon = if (autoReadEnabled) MiuixIcons.Glass.VolumeUp else MiuixIcons.Glass.VolumeOff,
+                        icon = if (autoReadEnabled) MapleIcons.VolumeUp else MapleIcons.VolumeOff,
                         onClick = {
                             showMenu = false
                             speechSettings?.let { current ->
@@ -471,7 +489,7 @@ private fun TopBarOverflowMenu(
 }
 
 @Composable
-private fun titleForRoute(route: AppRoute?): String = when (route) {
+internal fun titleForRoute(route: AppRoute?): String = when (route) {
     is AppRoute.Home, is AppRoute.Browser -> ""
     is AppRoute.Terminal -> stringResource(R.string.route_terminal)
     is AppRoute.Tools -> stringResource(R.string.route_tools)
@@ -480,6 +498,10 @@ private fun titleForRoute(route: AppRoute?): String = when (route) {
     is AppRoute.ImageGenGallery -> stringResource(R.string.image_gen_gallery_title)
     is AppRoute.Skills -> stringResource(R.string.route_skills)
     is AppRoute.SkillLibrary -> stringResource(R.string.maple_library_skill_title)
+    is AppRoute.Plugins -> stringResource(R.string.maple_plugin_settings_title)
+    is AppRoute.PluginDetail -> stringResource(R.string.maple_plugin_settings_details)
+    is AppRoute.PluginConfig -> stringResource(R.string.maple_plugin_settings_config)
+    is AppRoute.PluginLogs -> stringResource(R.string.maple_plugin_settings_logs)
     is AppRoute.ScheduledTasks -> stringResource(R.string.route_scheduled_tasks)
     is AppRoute.ScheduledTaskDetail -> stringResource(R.string.route_scheduled_task_detail)
     is AppRoute.ScheduledTaskEditor -> stringResource(
@@ -516,6 +538,8 @@ private fun titleForRoute(route: AppRoute?): String = when (route) {
     is AppRoute.CommunityCatalog -> stringResource(R.string.catalog_i18n_title)
     is AppRoute.CommunityCatalogProvider -> stringResource(R.string.catalog_i18n_select_models)
     is AppRoute.McpServers -> stringResource(R.string.route_mcp_servers)
+    is AppRoute.McpServerHost -> stringResource(R.string.mcp_host_title)
+    is AppRoute.McpServerCalls -> stringResource(R.string.mcp_host_calls)
     is AppRoute.McpServerDetail -> stringResource(R.string.route_mcp_server_detail)
     is AppRoute.ModelProviderDetail -> stringResource(R.string.route_provider_details)
     is AppRoute.ModelProviderNew -> stringResource(R.string.route_new_provider)
@@ -528,6 +552,7 @@ private fun titleForRoute(route: AppRoute?): String = when (route) {
     is AppRoute.SystemEntrySettings -> stringResource(R.string.maple_route_system_entry)
     is AppRoute.BackgroundRunSettings -> stringResource(R.string.maple_route_background_run)
     is AppRoute.PhoneControl -> stringResource(R.string.maple_phone_ui_title)
+    is AppRoute.MapleDive -> stringResource(R.string.maple_dive_title)
     is AppRoute.About -> stringResource(R.string.maple_route_about)
     is AppRoute.OpenSourceLicenses -> stringResource(R.string.maple_route_licenses)
     is AppRoute.InstallLog -> stringResource(R.string.maple_route_install_log)

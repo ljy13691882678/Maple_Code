@@ -8,6 +8,8 @@ import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Upsert
 
+internal data class StoredConversationIds(val total: Int, val ids: List<String>)
+
 @Dao
 internal interface ConversationDao : ChunkedTextDao {
     @Query(
@@ -25,6 +27,16 @@ internal interface ConversationDao : ChunkedTextDao {
 
     @Query("SELECT id, title, created_at, updated_at, is_pinned FROM conversations")
     suspend fun conversationIdentities(): List<ConversationIdentity>
+
+    @Query("SELECT COUNT(*) FROM conversations")
+    suspend fun storedConversationCount(): Int
+
+    @Query("SELECT id FROM conversations ORDER BY created_at DESC, id ASC LIMIT :limit")
+    suspend fun newestConversationIds(limit: Int): List<String>
+
+    @Transaction
+    suspend fun storedConversationIds(limit: Int): StoredConversationIds =
+        StoredConversationIds(storedConversationCount(), newestConversationIds(limit))
 
     @Query("UPDATE conversations SET title = :title, updated_at = :updatedAt, is_pinned = :isPinned WHERE id = :conversationId")
     suspend fun updateConversationTitle(conversationId: String, title: String, updatedAt: Long, isPinned: Boolean = false)
@@ -175,6 +187,9 @@ internal interface ConversationDao : ChunkedTextDao {
 
     @Query("SELECT EXISTS(SELECT 1 FROM conversation_messages WHERE conversation_id = :conversationId AND id = :messageId)")
     suspend fun hasMessage(conversationId: String, messageId: String): Boolean
+
+    @Query("SELECT EXISTS(SELECT 1 FROM conversation_messages WHERE conversation_id != :conversationId AND id IN (:ids))")
+    suspend fun hasForeignMessages(conversationId: String, ids: List<String>): Boolean
 
     @Query("UPDATE conversation_messages SET content = :content, is_edited = CASE WHEN type = 'user' THEN 1 ELSE is_edited END " +
         "WHERE conversation_id = :conversationId AND id = :messageId")

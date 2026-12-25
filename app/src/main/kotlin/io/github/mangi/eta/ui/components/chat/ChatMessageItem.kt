@@ -54,6 +54,7 @@ import androidx.compose.material.icons.rounded.Compress
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Flag
 import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.Lightbulb
@@ -98,6 +99,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.mangi.eta.R
 import io.github.mangi.eta.agent.imagegen.ImageGenToolCatalog
+import io.github.mangi.eta.agent.question.UserQuestion
 import io.github.mangi.eta.agent.model.AgentFileReferencePromptCodec
 import io.github.mangi.eta.agent.overlay.toolDisplayName
 import io.github.mangi.eta.ui.markdown.EditorialLineHeightStyle
@@ -141,9 +143,18 @@ import io.github.mangi.eta.ui.components.color
 import io.github.mangi.eta.ui.components.iconForTool
 import io.github.mangi.eta.ui.components.label
 import io.github.mangi.eta.ui.components.maple.MapleDimens
+import io.github.mangi.eta.ui.components.maple.MapleCrossfade
+import io.github.mangi.eta.ui.components.maple.MapleExpand
 import io.github.mangi.eta.ui.components.maple.MapleMotion
 import io.github.mangi.eta.ui.components.maple.rememberMapleHaptics
 import io.github.mangi.eta.ui.components.maple.rememberMaplePulse
+import io.github.mangi.eta.ui.components.plugin.PluginChatMessageAction
+import io.github.mangi.eta.ui.components.plugin.PluginFenceMessageScope
+import io.github.mangi.eta.ui.components.plugin.rememberPluginChatMessageMenu
+import io.github.mangi.eta.ui.theme.pluginUserBubbleSurface
+import io.github.mangi.eta.ui.theme.pluginUserBubbleText
+import io.github.mangi.eta.ui.theme.pluginAssistantSurface
+import io.github.mangi.eta.ui.theme.pluginAssistantText
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 
@@ -383,7 +394,15 @@ internal fun ChatMessageItem(
             compact = compact,
         )
         is RunTraceMessageUi -> RunTraceRow(message = message, onClick = onRunTraceClick, modifier = modifier)
-        is ToolActivityMessageUi -> if (message.toolName == ImageGenToolCatalog.TOOL_NAME) {
+        is ToolActivityMessageUi -> if (message.toolName == UserQuestion.TOOL_NAME) {
+            UserQuestionCard(message = message, modifier = modifier)
+        } else if (message.isWidgetCard()) {
+            InlineWidgetCard(
+                message = message,
+                onSendPrompt = if (messageActionsEnabled) onSuggestionClick else { _ -> },
+                modifier = modifier,
+            )
+        } else if (message.toolName == ImageGenToolCatalog.TOOL_NAME) {
             GeneratedImageMessageCard(
                 message = message,
                 assistantOverlay = assistantOverlay,
@@ -420,7 +439,27 @@ private fun UserMessageBubble(
     @Suppress("DEPRECATION")
     val clipboardManager = LocalClipboardManager.current
     val tooltipState = rememberTooltipState(isPersistent = true)
+    val pluginActions = if (assistantOverlay) null else rememberPluginChatMessageMenu(
+        messageId = message.id, message = message.content, role = "user", enabled = actionsEnabled,
+    )
     val haptic = LocalHapticFeedback.current
+    var showSentTime by rememberSaveable(message.id) { mutableStateOf(false) }
+    val timeAction = stringResource(
+        if (showSentTime) R.string.maple_chat_message_time_hide else R.string.maple_chat_message_time_show,
+    )
+    val onExpandItem = LocalOnChatItemExpand.current
+    val timeHaptics = rememberMapleHaptics()
+    val timeClick = if (message.sentAtMillis > 0L && LocalChatSelection.current?.active != true) {
+        Modifier.clickable(
+            interactionSource = remember(message.id) { MutableInteractionSource() },
+            indication = null,
+            onClickLabel = timeAction,
+        ) {
+            if (!showSentTime) onExpandItem()
+            showSentTime = !showSentTime
+            timeHaptics.click()
+        }
+    } else Modifier
     LaunchedEffect(actionsEnabled) {
         if (!actionsEnabled) {
             tooltipState.dismiss()
@@ -440,6 +479,8 @@ private fun UserMessageBubble(
     val displayRequest = rememberConversationReferenceLinks(appPrompt.request)
     val isDark = MiuixTheme.colorScheme.background.luminance() < 0.5f
     val overlayBubbleColor = if (isDark) Color(0xFF37393D) else Color(0xFFE5E7EA)
+    val pluginBubble = if (assistantOverlay) null else pluginUserBubbleSurface(isEditing)
+    val pluginText = if (assistantOverlay) null else pluginUserBubbleText()
     val imagePreviewer = LocalChatImagePreviewer.current
     val hasTextBubble = visiblePrompt.references.isNotEmpty() || appPrompt.request.isNotBlank() ||
         appPrompt.apps.isNotEmpty() || appPrompt.phoneControl
@@ -464,6 +505,7 @@ private fun UserMessageBubble(
         if (appPrompt.phoneControl) {
             PhoneControlChip(
                 onRemove = null,
+                screenMode = appPrompt.screenMode,
                 modifier = Modifier.padding(bottom = if (appPrompt.request.isNotBlank()) 8.dp else 0.dp),
             )
         }
@@ -475,7 +517,7 @@ private fun UserMessageBubble(
                         lineHeight = 23.sp,
                         lineHeightStyle = EditorialLineHeightStyle,
                     ),
-                    color = MiuixTheme.colorScheme.onSurface,
+                    color = pluginText ?: MiuixTheme.colorScheme.onSurface,
                 )
             }
         }
@@ -489,7 +531,7 @@ private fun UserMessageBubble(
         }
     }
 
-    Row(
+    Column(
         modifier = modifier
             .fillMaxWidth()
             .padding(
@@ -498,7 +540,7 @@ private fun UserMessageBubble(
                 top = if (assistantOverlay) 4.dp else 16.dp,
                 bottom = if (assistantOverlay) 4.dp else 6.dp,
             ),
-        horizontalArrangement = Arrangement.End,
+        horizontalAlignment = Alignment.End,
     ) {
         TooltipBox(
             positionProvider = TooltipDefaults.rememberTooltipPositionProvider(
@@ -545,6 +587,13 @@ private fun UserMessageBubble(
                                 },
                             )
                         }
+                        if (pluginActions != null) {
+                            MessageTooltipAction(
+                                icon = Icons.Rounded.Extension,
+                                label = stringResource(R.string.maple_plugin_chat_message_actions),
+                                onClick = { tooltipState.dismiss(); pluginActions() },
+                            )
+                        }
                     }
                 }
             },
@@ -584,7 +633,7 @@ private fun UserMessageBubble(
                             )
                     } else {
                         // 液态玻璃气泡：壁纸下实时模糊与边缘折射（见 chatGlassSurface）；编辑中外沿加主色描边。
-                        Modifier.chatGlassSurface(
+                        pluginBubble ?: Modifier.chatGlassSurface(
                             tint = chatBubbleColor(MiuixTheme.colorScheme.surfaceContainerHigh, raised = true),
                             topStart = UserBubbleCorner,
                             topEnd = UserBubbleCorner,
@@ -597,6 +646,7 @@ private fun UserMessageBubble(
                         modifier = Modifier
                             .widthIn(max = 316.dp)
                             .then(bubbleSurface)
+                            .then(timeClick)
                             .padding(
                                 horizontal = if (assistantOverlay) 14.dp else 16.dp,
                                 vertical = if (assistantOverlay) 9.dp else 10.5.dp,
@@ -612,6 +662,12 @@ private fun UserMessageBubble(
                     )
                 }
             }
+        }
+        MapleExpand(visible = showSentTime && message.sentAtMillis > 0L) {
+            MessageSentTime(
+                sentAtMillis = message.sentAtMillis,
+                modifier = Modifier.padding(top = MapleDimens.MessageTimeGap, end = MapleDimens.MessageTimeEndInset),
+            )
         }
     }
 }
@@ -1037,11 +1093,15 @@ private fun AgentMessageBlock(
     // 主题壁纸下，回答放进与用户气泡同族的液态玻璃卡片（分组卡片色，透明度见 chatBubbleColor，
     // 光效见 chatGlassSurface），正文不直接压在图片上。卡片贴页边距，内边距与用户气泡一致，首尾行不压在圆角里。
     val onWallpaper = !assistantOverlay && LocalThemeWallpaper.current != null
+    val pluginAnswer = if (assistantOverlay) null else pluginAssistantSurface()
+    val pluginAnswerText = if (assistantOverlay) null else pluginAssistantText()
     Column(
         modifier = modifier
             .fillMaxWidth()
             .then(
-                if (onWallpaper) {
+                if (pluginAnswer != null) {
+                    pluginAnswer
+                } else if (onWallpaper) {
                     Modifier
                         .padding(horizontal = MapleDimens.PageHorizontal)
                         .padding(top = 4.dp, bottom = 6.dp)
@@ -1060,42 +1120,44 @@ private fun AgentMessageBlock(
                 },
             ),
     ) {
-        when {
-            message.content.isBlank() && message.isStreaming -> {
-                AITypingIndicator(
-                    modifier = Modifier.padding(top = 4.dp)
-                )
-            }
-            streamingState != null && !revealComplete && !displayTransformed -> {
-                StreamingMarkdown(
-                    state = streamingState,
-                    content = message.content,
-                    isStreaming = message.isStreaming,
-                    tone = MarkdownTone.Answer,
-                    onRevealCompleteChange = { streamingRevealComplete = it },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-            message.renderMarkdown -> {
-                SelectionContainer {
-                    StaticMarkdown(
-                        content = displayContent,
+        PluginFenceMessageScope(messageId = message.id, streaming = message.isStreaming) {
+            when {
+                message.content.isBlank() && message.isStreaming -> {
+                    AITypingIndicator(
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                }
+                streamingState != null && !revealComplete && !displayTransformed -> {
+                    StreamingMarkdown(
+                        state = streamingState,
+                        content = message.content,
+                        isStreaming = message.isStreaming,
                         tone = MarkdownTone.Answer,
-                        parsed = completedDocument.takeIf { !displayTransformed },
+                        onRevealCompleteChange = { streamingRevealComplete = it },
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
-            }
-            displayContent.isNotBlank() -> {
-                SelectionContainer {
-                    Text(
-                        text = displayContent,
-                        style = MiuixTheme.textStyles.body1.copy(
-                            lineHeight = 25.sp,
-                            lineHeightStyle = EditorialLineHeightStyle,
-                        ),
-                        color = MiuixTheme.colorScheme.onSurface,
-                    )
+                message.renderMarkdown -> {
+                    SelectionContainer {
+                        StaticMarkdown(
+                            content = displayContent,
+                            tone = MarkdownTone.Answer,
+                            parsed = completedDocument.takeIf { !displayTransformed },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+                displayContent.isNotBlank() -> {
+                    SelectionContainer {
+                        Text(
+                            text = displayContent,
+                            style = MiuixTheme.textStyles.body1.copy(
+                                lineHeight = 25.sp,
+                                lineHeightStyle = EditorialLineHeightStyle,
+                            ),
+                            color = pluginAnswerText ?: MiuixTheme.colorScheme.onSurface,
+                        )
+                    }
                 }
             }
         }
@@ -1147,6 +1209,14 @@ private fun AgentMessageBlock(
                 )
                 if (allowSpeech) SpeechReadAloudButton(message.id, message.content)
                 if (showMessageActions) {
+                    if (!assistantOverlay) {
+                        PluginChatMessageAction(
+                            messageId = message.id,
+                            message = message.content,
+                            role = "assistant",
+                            enabled = messageActionsEnabled,
+                        )
+                    }
                     if (message.characterEditable) {
                         TooltipBox(
                             text = stringResource(R.string.chat_edit_character_reply),
@@ -1202,17 +1272,16 @@ private fun AgentMessageBlock(
                             modifier = Modifier.padding(start = 4.dp),
                         )
                     }
-                    if (message.characterEditable && message.candidateCount > 1) {
-                        Spacer(Modifier.weight(1f))
-                        CandidateSwitcher(
-                            selected = message.selectedCandidate,
-                            count = message.candidateCount,
-                            enabled = messageActionsEnabled,
-                            onSelect = onSelectCandidate,
-                        )
-                    }
                 }
             }
+        }
+        MapleExpand(visible = showMessageActions && revealComplete && message.candidateCount > 1) {
+            CandidateSwitcher(
+                selected = message.selectedCandidate,
+                count = message.candidateCount,
+                enabled = messageActionsEnabled,
+                onSelect = onSelectCandidate,
+            )
         }
     }
 }
@@ -1309,31 +1378,32 @@ private fun CandidateSwitcher(
     enabled: Boolean,
     onSelect: (Int) -> Unit,
 ) {
+    val haptics = rememberMapleHaptics()
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier
-            .clip(RoundedCornerShape(percent = 50))
-            .background(MiuixTheme.colorScheme.surfaceContainerHigh)
-            .padding(horizontal = 2.dp),
+        modifier = Modifier.padding(top = MapleDimens.GroupSpacing).offset(x = -AnswerActionCenterOffset),
+        horizontalArrangement = Arrangement.spacedBy(MapleDimens.IconEndPadding),
     ) {
         AnswerActionButton(
             icon = Icons.Rounded.ChevronLeft,
             contentDescription = stringResource(R.string.chat_previous_candidate),
-            onClick = { onSelect(selected - 1) },
+            onClick = { haptics.step(); onSelect(selected - 1) },
             enabled = enabled && selected > 0,
             tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
         )
-        Text(
-            text = "${selected + 1}/$count",
-            style = MiuixTheme.textStyles.footnote1,
-            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.widthIn(min = 28.dp),
-        )
+        MapleCrossfade(state = selected, contentAlignment = Alignment.Center) { index ->
+            Text(
+                text = stringResource(R.string.maple_reply_position, index + 1, count),
+                style = MiuixTheme.textStyles.footnote1,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.widthIn(min = MapleDimens.InlineButtonHeight),
+            )
+        }
         AnswerActionButton(
             icon = Icons.Rounded.ChevronRight,
             contentDescription = stringResource(R.string.chat_next_candidate),
-            onClick = { onSelect(selected + 1) },
+            onClick = { haptics.step(); onSelect(selected + 1) },
             enabled = enabled && selected < count - 1,
             tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
         )

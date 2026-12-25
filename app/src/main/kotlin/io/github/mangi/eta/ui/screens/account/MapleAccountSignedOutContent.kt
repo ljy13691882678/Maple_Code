@@ -1,6 +1,7 @@
 package io.github.mangi.eta.ui.screens.account
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardOptions
@@ -17,7 +18,10 @@ import androidx.compose.material.icons.rounded.Security
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -33,6 +37,7 @@ import androidx.compose.ui.text.style.TextAlign
 import io.github.mangi.eta.R
 import io.github.mangi.eta.core.MapleBrand
 import io.github.mangi.eta.data.account.MapleRegisterRequest
+import io.github.mangi.eta.data.account.MapleRegistrationIssue
 import io.github.mangi.eta.data.account.MapleServiceStatus
 import io.github.mangi.eta.data.account.isMapleEmailVerificationCode
 import io.github.mangi.eta.ui.components.DialogActions
@@ -42,10 +47,9 @@ import io.github.mangi.eta.ui.components.maple.MapleArrowPreference
 import io.github.mangi.eta.ui.components.maple.MapleBanner
 import io.github.mangi.eta.ui.components.maple.MapleCrossfade
 import io.github.mangi.eta.ui.components.maple.MapleDimens
-import io.github.mangi.eta.ui.components.maple.MapleErrorState
+import io.github.mangi.eta.ui.components.maple.MapleExpand
+import io.github.mangi.eta.ui.components.maple.MapleInlineButton
 import io.github.mangi.eta.ui.components.maple.MapleInlineError
-import io.github.mangi.eta.ui.components.maple.MapleLoadingState
-import io.github.mangi.eta.ui.components.maple.MapleMotion
 import io.github.mangi.eta.ui.components.maple.MaplePrimaryButton
 import io.github.mangi.eta.ui.components.maple.MapleSecondaryButton
 import io.github.mangi.eta.ui.components.maple.MapleTone
@@ -66,6 +70,9 @@ private val FormPadding = MapleDimens.CardContentPadding
 
 /**
  * 未登录：品牌头 + 原生登录 / 注册；开启人机验证时仅在提交前显示验证面板。
+ *
+ * 表单不等登录选项读取完成：读取期间按默认选项（密码登录、邮箱验证注册）直接显示，读到后在原位更新；
+ * 读取失败时表单照常可用，顶部给出原因与重试。每次提交前账户层都会重新读取最新选项。
  */
 @Composable
 internal fun MapleAccountSignedOutContent(
@@ -75,6 +82,15 @@ internal fun MapleAccountSignedOutContent(
     onOpenLink: (String) -> Unit,
     onNavigate: (AppRoute) -> Unit,
 ) {
+    val keyboard = LocalSoftwareKeyboardController.current
+    // 只保留本次点击，离开表单时丢弃。确认后再从表单读取密码和验证码。
+    var pendingAction by remember(store, fields, store.tab) { mutableStateOf<(() -> Unit)?>(null) }
+    val requireLegalAgreement: (() -> Unit) -> Unit = { action ->
+        if (!store.busy && pendingAction == null) {
+            keyboard?.hide()
+            pendingAction = action
+        }
+    }
     LaunchedEffect(store) {
         store.loadStatus()
         store.resumeCooldown()
@@ -87,7 +103,7 @@ internal fun MapleAccountSignedOutContent(
                 fields.registerConfirm.text.toString(), fields.registerEmail.text.toString(),
                 fields.registerCode.text.toString(), fields.registerInvite.text.toString(),
             )
-        }.drop(1).collect { store.cancelNativeAction() }
+        }.drop(1).collect { store.onAuthFieldsEdited() }
     }
     DisposableEffect(store, fields) {
         onDispose {
@@ -95,34 +111,68 @@ internal fun MapleAccountSignedOutContent(
             fields.clearSecrets()
         }
     }
+    val load = store.status
+    val status = rememberRetained((load as? MapleStatusLoad.Ready)?.status) ?: MapleServiceStatus.Default
     Column(modifier = Modifier.fillMaxWidth()) {
         AuthHeaderCard()
         SettingsGroupCard {
-            MapleCrossfade(
-                state = store.status,
-                modifier = Modifier.fillMaxWidth(),
-                contentAlignment = Alignment.TopCenter,
-                transform = MapleMotion.StateSwap,
-            ) { load ->
-                when (load) {
-                    MapleStatusLoad.Loading -> MapleLoadingState(
-                        text = stringResource(R.string.maple_account_status_loading),
-                    )
-                    is MapleStatusLoad.Failed -> MapleErrorState(
-                        message = load.message,
-                        title = stringResource(R.string.maple_account_status_failed_title),
-                        onAction = { store.loadStatus(force = true) },
-                    )
-                    is MapleStatusLoad.Ready -> AuthForms(
-                        status = load.status,
-                        store = store,
-                        fields = fields,
-                        linkError = linkError,
-                        onOpenLink = onOpenLink,
-                        onNavigate = onNavigate,
-                    )
-                }
+            AuthForms(
+                status = status,
+                statusError = (load as? MapleStatusLoad.Failed)?.message,
+                store = store,
+                fields = fields,
+                linkError = linkError,
+                onOpenLink = { url -> requireLegalAgreement { onOpenLink(url) } },
+                onNavigate = onNavigate,
+                requireLegalAgreement = requireLegalAgreement,
+            )
+        }
+    }
+    MapleAccountLegalDialog(
+        show = pendingAction != null,
+        onOpenLink = onOpenLink,
+        linkError = linkError,
+        onAgree = {
+            val action = pendingAction
+            pendingAction = null
+            action?.invoke()
+        },
+    )
+}
+
+/** 登录选项读取失败：写明原因并可重试，表单留在下方照常可用。 */
+@Composable
+private fun StatusFailure(
+    message: String?,
+    onRetry: () -> Unit,
+) {
+    val shown = rememberRetained(message)
+    MapleExpand(visible = message != null) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = FormPadding)
+                .padding(bottom = MapleDimens.GroupSpacing),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = stringResource(R.string.maple_account_status_failed_title),
+                    style = MiuixTheme.textStyles.body2,
+                    color = MiuixTheme.colorScheme.error,
+                )
+                Text(
+                    text = shown.orEmpty(),
+                    style = MiuixTheme.textStyles.body2,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
             }
+            MapleInlineButton(
+                text = stringResource(R.string.maple_action_retry),
+                onClick = onRetry,
+                primary = true,
+                modifier = Modifier.padding(start = MapleDimens.IconEndPadding),
+            )
         }
     }
 }
@@ -151,47 +201,62 @@ private fun AuthHeaderCard() {
 @Composable
 private fun AuthForms(
     status: MapleServiceStatus,
+    statusError: String?,
     store: MapleAuthStore,
     fields: MapleAuthFields,
     linkError: String?,
     onOpenLink: (String) -> Unit,
     onNavigate: (AppRoute) -> Unit,
+    requireLegalAgreement: (() -> Unit) -> Unit,
 ) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = FormPadding),
     ) {
+        StatusFailure(message = statusError, onRetry = { store.loadStatus(force = true) })
         AuthTabs(
             selected = store.tab,
             enabled = !store.busy,
             onSelect = store::selectTab,
             modifier = Modifier.padding(horizontal = FormPadding),
         )
+        // 键里带上“服务端是否开启这种表单”：读到的选项与默认不同时，表单与网站入口之间也走淡入淡出。
+        val formEnabled = when (store.tab) {
+            MapleAuthTab.SignIn -> status.passwordLoginEnabled
+            MapleAuthTab.Register -> status.registerEnabled
+        }
         MapleCrossfade(
-            state = store.tab,
+            state = store.tab to formEnabled,
             modifier = Modifier.fillMaxWidth(),
             contentAlignment = Alignment.TopCenter,
-        ) { tab ->
+        ) { (tab, enabled) ->
             when (tab) {
                 MapleAuthTab.SignIn -> SignInForm(
-                    status = status,
+                    enabled = enabled,
                     store = store,
                     fields = fields,
                     linkError = linkError,
                     onOpenLink = onOpenLink,
                     onNavigate = onNavigate,
+                    requireLegalAgreement = requireLegalAgreement,
                 )
                 MapleAuthTab.Register -> RegisterForm(
+                    enabled = enabled,
                     status = status,
                     store = store,
                     fields = fields,
                     linkError = linkError,
                     onOpenLink = onOpenLink,
+                    requireLegalAgreement = requireLegalAgreement,
                 )
             }
         }
-        OAuthSection(status = status, enabled = !store.busy, onNavigate = onNavigate)
+        OAuthSection(
+            status = status,
+            enabled = !store.busy,
+            onNavigate = { route -> requireLegalAgreement { onNavigate(route) } },
+        )
     }
 }
 
@@ -207,28 +272,31 @@ private fun OAuthSection(
     modifier: Modifier = Modifier,
 ) {
     val providers = status.oauthProviders
-    if (providers.isEmpty()) return
-    Column(modifier = modifier.fillMaxWidth()) {
-        Text(
-            text = stringResource(R.string.maple_account_oauth_title),
-            style = MiuixTheme.textStyles.body2,
-            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-            textAlign = TextAlign.Center,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = FormPadding)
-                .padding(horizontal = FormPadding),
-        )
-        providers.forEach { provider ->
-            MapleSecondaryButton(
-                text = stringResource(R.string.maple_account_oauth_continue, provider.name),
-                leadingIcon = if (provider.id == "github") ImageVector.vectorResource(R.drawable.ic_github_outline) else null,
-                onClick = { onNavigate(AppRoute.MapleAccountOAuth(providerId = provider.id)) },
-                enabled = enabled,
+    val shown = rememberRetained(providers.takeIf { it.isNotEmpty() }).orEmpty()
+    // 默认选项不含第三方登录：读到服务端开启的提供方后展开，不硬切。
+    MapleExpand(visible = providers.isNotEmpty(), modifier = modifier) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Text(
+                text = stringResource(R.string.maple_account_oauth_title),
+                style = MiuixTheme.textStyles.body2,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                textAlign = TextAlign.Center,
                 modifier = Modifier
-                    .padding(top = MapleDimens.GroupSpacing)
+                    .fillMaxWidth()
+                    .padding(top = FormPadding)
                     .padding(horizontal = FormPadding),
             )
+            shown.forEach { provider ->
+                MapleSecondaryButton(
+                    text = stringResource(R.string.maple_account_oauth_continue, provider.name),
+                    leadingIcon = if (provider.id == "github") ImageVector.vectorResource(R.drawable.ic_github_outline) else null,
+                    onClick = { onNavigate(AppRoute.MapleAccountOAuth(providerId = provider.id)) },
+                    enabled = enabled,
+                    modifier = Modifier
+                        .padding(top = MapleDimens.GroupSpacing)
+                        .padding(horizontal = FormPadding),
+                )
+            }
         }
     }
 }
@@ -271,14 +339,15 @@ private fun AuthTabs(
 
 @Composable
 private fun SignInForm(
-    status: MapleServiceStatus,
+    enabled: Boolean,
     store: MapleAuthStore,
     fields: MapleAuthFields,
     linkError: String?,
     onOpenLink: (String) -> Unit,
     onNavigate: (AppRoute) -> Unit,
+    requireLegalAgreement: (() -> Unit) -> Unit,
 ) {
-    if (!status.passwordLoginEnabled) {
+    if (!enabled) {
         WebOnlyNotice(
             message = stringResource(R.string.maple_account_sign_in_disabled),
             linkError = linkError,
@@ -288,13 +357,11 @@ private fun SignInForm(
         )
         return
     }
-    val keyboard = LocalSoftwareKeyboardController.current
     val passwordFocus = remember { FocusRequester() }
     val busy = store.busy
-    val canSubmit = fields.signInUsername.text.isNotBlank() && fields.signInPassword.text.isNotEmpty()
+    val canSubmit = !busy && fields.signInUsername.text.isNotBlank() && fields.signInPassword.text.isNotEmpty()
     val submit: () -> Unit = {
-        if (canSubmit) {
-            keyboard?.hide()
+        if (canSubmit) requireLegalAgreement {
             store.signIn(fields.signInUsername.text.toString(), fields.signInPassword.text.toString())
         }
     }
@@ -342,13 +409,15 @@ private fun SignInForm(
 
 @Composable
 private fun RegisterForm(
+    enabled: Boolean,
     status: MapleServiceStatus,
     store: MapleAuthStore,
     fields: MapleAuthFields,
     linkError: String?,
     onOpenLink: (String) -> Unit,
+    requireLegalAgreement: (() -> Unit) -> Unit,
 ) {
-    if (!status.registerEnabled) {
+    if (!enabled) {
         WebOnlyNotice(
             message = stringResource(R.string.maple_account_register_disabled),
             linkError = linkError,
@@ -360,19 +429,35 @@ private fun RegisterForm(
     }
     val needsEmail = status.emailVerificationRequired
     val keyboard = LocalSoftwareKeyboardController.current
+    // 同一注册表单发码后无需再次确认；更换用户名、邮箱或离开注册页即失效。
+    var registrationAgreed by remember(
+        store.tab,
+        fields.registerUsername.text.toString(),
+        fields.registerEmail.text.toString(),
+    ) { mutableStateOf(false) }
+    val confirmRegistration: (() -> Unit) -> Unit = { action ->
+        if (registrationAgreed) {
+            action()
+        } else {
+            requireLegalAgreement {
+                registrationAgreed = true
+                action()
+            }
+        }
+    }
     val passwordFocus = remember { FocusRequester() }
     val confirmFocus = remember { FocusRequester() }
     val emailFocus = remember { FocusRequester() }
     val codeFocus = remember { FocusRequester() }
     val inviteFocus = remember { FocusRequester() }
     val busy = store.busy
-    val canSubmit = fields.registerUsername.text.isNotBlank() &&
-        fields.registerPassword.text.isNotEmpty() &&
+    val issue = MapleRegistrationIssue.check(fields.registerUsername.text, fields.registerPassword.text)
+    val canSubmit = !busy && issue == null &&
         fields.registerConfirm.text.isNotEmpty() &&
         (!needsEmail || (fields.registerEmail.text.isNotBlank() && isMapleEmailVerificationCode(fields.registerCode.text)))
     val mismatchMessage = stringResource(R.string.maple_account_password_mismatch)
     val submit: () -> Unit = {
-        if (canSubmit) {
+        if (canSubmit) confirmRegistration {
             keyboard?.hide()
             store.register(
                 request = MapleRegisterRequest(
@@ -396,7 +481,7 @@ private fun RegisterForm(
     Column(modifier = Modifier.fillMaxWidth()) {
         MapleAccountTextField(
             state = fields.registerUsername,
-            label = stringResource(R.string.maple_account_field_username),
+            label = stringResource(R.string.maple_register_username_hint),
             icon = Icons.Rounded.Person,
             enabled = !busy,
             onImeAction = { passwordFocus.requestFocus() },
@@ -406,7 +491,7 @@ private fun RegisterForm(
         )
         MapleAccountPasswordField(
             state = fields.registerPassword,
-            label = stringResource(R.string.maple_account_field_password),
+            label = stringResource(R.string.maple_register_password_hint),
             enabled = !busy,
             onImeAction = { confirmFocus.requestFocus() },
             modifier = Modifier
@@ -424,46 +509,50 @@ private fun RegisterForm(
                 .padding(horizontal = FormPadding)
                 .focusRequester(confirmFocus),
         )
-        if (needsEmail) {
-            MapleAccountTextField(
-                state = fields.registerEmail,
-                label = stringResource(R.string.maple_account_field_email),
-                icon = Icons.Rounded.Email,
-                enabled = !busy,
-                keyboardType = KeyboardType.Email,
-                onImeAction = { codeFocus.requestFocus() },
-                modifier = Modifier
-                    .padding(top = MapleDimens.GroupSpacing)
-                    .padding(horizontal = FormPadding)
-                    .focusRequester(emailFocus),
-            )
-            SendCodeButton(
-                store = store,
-                email = fields.registerEmail,
-                enabled = !busy,
-                modifier = Modifier
-                    .padding(top = MapleDimens.GroupSpacing)
-                    .padding(horizontal = FormPadding),
-            )
-            AccountMessage(
-                text = store.codeSentTo?.let { stringResource(R.string.maple_account_code_sent, it) },
-                tone = MapleTone.Positive,
-                modifier = Modifier.padding(horizontal = FormPadding),
-            )
-            MapleInlineError(message = store.codeError)
-            MapleAccountTextField(
-                state = fields.registerCode,
-                label = stringResource(R.string.maple_account_field_code),
-                icon = Icons.Rounded.Security,
-                enabled = !busy,
-                keyboardType = KeyboardType.Number,
-                inputTransformation = MapleEmailCodeInput,
-                onImeAction = { inviteFocus.requestFocus() },
-                modifier = Modifier
-                    .padding(top = MapleDimens.GroupSpacing)
-                    .padding(horizontal = FormPadding)
-                    .focusRequester(codeFocus),
-            )
+        // 读到“无需邮箱验证”时邮箱与验证码收起；默认按需要验证显示，提交时以服务端最新选项为准。
+        MapleExpand(visible = needsEmail) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                MapleAccountTextField(
+                    state = fields.registerEmail,
+                    label = stringResource(R.string.maple_account_field_email),
+                    icon = Icons.Rounded.Email,
+                    enabled = !busy,
+                    keyboardType = KeyboardType.Email,
+                    onImeAction = { codeFocus.requestFocus() },
+                    modifier = Modifier
+                        .padding(top = MapleDimens.GroupSpacing)
+                        .padding(horizontal = FormPadding)
+                        .focusRequester(emailFocus),
+                )
+                SendCodeButton(
+                    store = store,
+                    email = fields.registerEmail,
+                    enabled = !busy,
+                    requireLegalAgreement = confirmRegistration,
+                    modifier = Modifier
+                        .padding(top = MapleDimens.GroupSpacing)
+                        .padding(horizontal = FormPadding),
+                )
+                AccountMessage(
+                    text = store.codeSentTo?.let { stringResource(R.string.maple_account_code_sent, it) },
+                    tone = MapleTone.Positive,
+                    modifier = Modifier.padding(horizontal = FormPadding),
+                )
+                MapleInlineError(message = store.codeError)
+                MapleAccountTextField(
+                    state = fields.registerCode,
+                    label = stringResource(R.string.maple_account_field_code),
+                    icon = Icons.Rounded.Security,
+                    enabled = !busy,
+                    keyboardType = KeyboardType.Number,
+                    inputTransformation = MapleEmailCodeInput,
+                    onImeAction = { inviteFocus.requestFocus() },
+                    modifier = Modifier
+                        .padding(top = MapleDimens.GroupSpacing)
+                        .padding(horizontal = FormPadding)
+                        .focusRequester(codeFocus),
+                )
+            }
         }
         MapleAccountTextField(
             state = fields.registerInvite,
@@ -478,7 +567,12 @@ private fun RegisterForm(
                 .padding(horizontal = FormPadding)
                 .focusRequester(inviteFocus),
         )
-        MapleInlineError(message = store.registerError)
+        val showIssue = when (issue) {
+            MapleRegistrationIssue.UsernameRequired -> fields.registerUsername.text.isNotEmpty()
+            MapleRegistrationIssue.PasswordShort -> fields.registerPassword.text.isNotEmpty()
+            else -> true
+        }
+        MapleInlineError(message = if (issue != null && showIssue) stringResource(issue.resId) else store.registerError)
         MaplePrimaryButton(
             text = stringResource(R.string.maple_account_register_submit),
             onClick = submit,
@@ -498,6 +592,7 @@ private fun SendCodeButton(
     store: MapleAuthStore,
     email: TextFieldState,
     enabled: Boolean,
+    requireLegalAgreement: (() -> Unit) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val label = when {
@@ -507,7 +602,7 @@ private fun SendCodeButton(
     }
     MapleSecondaryButton(
         text = label,
-        onClick = { store.sendCode(email.text.toString()) },
+        onClick = { requireLegalAgreement { store.sendCode(email.text.toString()) } },
         enabled = enabled && !store.sendingCode && store.cooldownSeconds == 0 && email.text.isNotBlank(),
         modifier = modifier,
     )

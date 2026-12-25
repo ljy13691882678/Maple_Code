@@ -2,12 +2,19 @@ package io.github.mangi.eta.agent.model
 
 import io.github.mangi.eta.R
 import io.github.mangi.eta.agent.runtime.ipc.AgentEvent
+import io.github.mangi.eta.agent.runtime.AgentRunCancelledException
 import io.github.mangi.eta.agent.runtime.AgentRunController
 import io.github.mangi.eta.agent.runtime.AgentTokenUsage
 import io.github.mangi.eta.agent.lore.ContextExtensionsRunContext
+import io.github.mangi.eta.agent.phone.MapleDivePlan
+import io.github.mangi.eta.agent.plugin.PluginModelRoute
+import io.github.mangi.eta.agent.tool.AgentToolRequirements
 import io.github.mangi.eta.agent.roleplay.RoleplayRunContext
+import io.github.mangi.eta.agent.skill.SkillReferenceProjection
 import io.github.mangi.eta.agent.subagent.AgentSubagentToolCatalog
 import io.github.mangi.eta.core.AppStrings
+import io.github.mangi.eta.core.AgentLogger
+import io.github.mangi.eta.data.model.ProviderTypes
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -18,6 +25,8 @@ import org.json.JSONObject
 import io.github.mangi.eta.agent.model.format.AgentTraceFormatter
 import io.github.mangi.eta.agent.model.format.CitationFormatter
 import io.github.mangi.eta.agent.model.format.CitationSource
+import io.github.mangi.eta.agent.question.UserQuestion
+import io.github.mangi.eta.agent.question.UserQuestionSnapshot
 import io.github.mangi.eta.agent.model.provider.AgentModelClient
 import io.github.mangi.eta.agent.model.provider.AgentModelFailure
 import io.github.mangi.eta.agent.model.provider.AgentModelRetry
@@ -35,12 +44,15 @@ private const val THINKING_ROW_MIN_VISIBLE_MS = 1_000L
 /** 等后台工作时检查插话与停止的间隔；后台结果到达会立即唤醒，不必等满。 */
 private const val BACKGROUND_POLL_MS = 500L
 
+private val screenMutationsWithoutSnapshot = setOf(
+    MapleDivePlan.NAME, "launch_app", "open_uri", "open_system_panel", "present_to_user", "set_clipboard",
+)
+
 /**
  * 单次 Agent run 的纯编排循环。
  *
  * 一次 assistant 响应及其完整工具批次构成一个 turn；
- * steering 只在 turn 结束后注入，不能用取消网络或关闭工具资源来模拟。循环不设置本地轮次上限，
- * 由模型自然结束、取消或错误终止。
+ * 默认在轮次边界注入补充消息；MapleDive 可以先丢弃未提交的推理，已派发的工具仍须完成核验。
  */
 internal class AgentLoop(
     private val config: AgentModelClient.ModelConfig,
@@ -52,6 +64,8 @@ internal class AgentLoop(
     private val traceFormatter: AgentTraceFormatter,
     private val onEvent: (AgentEvent) -> Unit,
     private val toolsForRound: (() -> JSONArray)? = null,
+    private val executionToolNames: (() -> Set<String>)? = null,
+    private val resolveToolCall: ((AgentModelClient.ToolCall) -> AgentModelClient.ToolCall)? = null,
     private val modelRetry: AgentModelRetry = AgentModelRetry(),
     private val sessionId: String = java.util.UUID.randomUUID().toString(),
     private val transcript: JSONArray = JSONArray(),
@@ -62,16 +76,22 @@ internal class AgentLoop(
     private val purpose: ProviderRequestPurpose = ProviderRequestPurpose.CHAT,
     private val roleplayContext: RoleplayRunContext? = null,
     private val extensionContext: ContextExtensionsRunContext? = null,
+    private val skillReferences: SkillReferenceProjection? = null,
+    private val pluginContext: io.github.mangi.eta.agent.plugin.PluginRunContext? = null,
+    private val mcpReferences: io.github.mangi.eta.agent.mcp.McpReferenceProjection? = null,
     initialSupplementIndex: Int = 0,
     /** 目标模式：模型自然结束一轮后决定是否自动续跑；null 表示本次运行没有目标续跑。 */
     private val goalContinuation: AgentGoalContinuation? = null,
     /** 转到后台的子代理：结果在轮次边界送回模型；null 表示本次运行没有后台工作。 */
     private val backgroundWork: AgentBackgroundWork? = null,
+    private val mapleDive: Boolean = false,
+    private val logger: AgentLogger? = null,
 ) {
     data class Result(
         val content: String,
         val reasoningContent: String,
         val sensitiveToolCallIds: Set<String>,
+        val showCaption: Boolean = true,
     )
 
     private data class ToolOutcome(
@@ -82,6 +102,15 @@ internal class AgentLoop(
     private var availableToolNames = emptySet<String>()
     private val accumulatedReasoning = StringBuilder()
     private val thinkingBlockStartMs = mutableMapOf<Pair<Int, Int>, Long>()
+
+    /** 写文件工具参数块的行数扫描（按轮次与块序号）；只留计数与路径，块结束即丢弃。 */
+    private val fileWriteScanners =
+        mutableMapOf<Pair<Int, Int>, io.github.mangi.eta.agent.model.format.AgentFileWriteArgumentScanner>()
+    private val streamedInvocationNames = mutableMapOf<Pair<Int, Int>, String>()
+
+    /** 思考块的显示分段（按轮次与块序号）：停顿后再传回的思考另起一行；块结束即丢弃，不影响模型上下文。 */
+    private val thinkingSplitters =
+        mutableMapOf<Pair<Int, Int>, io.github.mangi.eta.agent.model.format.AgentThinkingPauseSplitter>()
     private val sensitiveToolCallIds = linkedSetOf<String>()
     private val toolBatchLock = Any()
     private var pendingToolImageMessage: JSONObject? = null
@@ -103,11 +132,14 @@ internal class AgentLoop(
     private var backgroundResultIndex = 0
     /** 当前目标回合（上一条用户、补充或续跑消息之后）调用过的工具，供续跑判断有没有实质进展。 */
     private val turnToolNames = mutableListOf<String>()
+    private val deliveredQuestionAnswers = mutableSetOf<String>()
 
     /** 角色设定与世界书 / 正则只投影到请求；主请求与压缩摘要请求用同一投影，保持相同前缀。 */
     private fun projectRequestMessages(source: JSONArray): JSONArray {
         val roleplayProjected = roleplayContext?.projectMessages(source) ?: source
-        return extensionContext?.project(roleplayProjected) ?: roleplayProjected
+        val projected = extensionContext?.project(roleplayProjected) ?: roleplayProjected
+        val skills = skillReferences?.project(projected) ?: projected
+        return mcpReferences?.project(skills) ?: skills
     }
 
     fun contextSnapshot(): AgentContextSnapshot? = context.snapshot()
@@ -161,16 +193,25 @@ internal class AgentLoop(
 
     fun run(): Result {
         var round = 1
+        var toolStep = 0
+        var canFinishPlan = mapleDive && roleplayContext == null && purpose == ProviderRequestPurpose.CHAT
+        val pluginRoute = if (pluginContext != null && config.providerId.isNotBlank() && config.model.isNotBlank()) {
+            PluginModelRoute(config.providerId, config.model, config.reasoningEffort?.wireValue)
+        } else null
 
         while (true) {
             runController.throwIfCancelled()
             if (purpose.allowsTools) {
-                appendPendingSteeringMessage()
+                // 连续口述可能在一次网络请求内到达多句；同一轮按顺序交付，避免每句空跑一轮。
+                if (mapleDive) {
+                    while (runController.hasPendingSteering && appendPendingSteeringMessage()) runController.throwIfCancelled()
+                } else appendPendingSteeringMessage()
                 appendBackgroundResults(round)
             }
 
             // 带签名的工具链沿用发出调用时的请求前缀，工具链完成后再刷新目录。
-            val roundTools = if (SignedToolContext.hasPendingResponse(messages)) {
+            val signed = SignedToolContext.hasPendingResponse(messages)
+            val roundTools = if (signed) {
                 precedingTools ?: tools
             } else if (purpose.allowsTools) {
                 toolsForRound?.invoke() ?: tools
@@ -178,14 +219,14 @@ internal class AgentLoop(
                 JSONArray()
             }
             precedingTools = roundTools
-            availableToolNames = (0 until roundTools.length()).mapNotNullTo(mutableSetOf()) { index ->
+            availableToolNames = executionToolNames?.invoke() ?: (0 until roundTools.length()).mapNotNullTo(mutableSetOf()) { index ->
                 roundTools.optJSONObject(index)?.optJSONObject("function")?.optString("name")
             }
             publishTranscript()
             if (purpose.allowsTools) context.compact()
-            val requestMessages = AssistantScreenContextProjection.project(
-                projectRequestMessages(messages),
-            )
+            val projected = AssistantScreenContextProjection.project(projectRequestMessages(messages))
+            val requestMessages = pluginContext?.project(projected, toolStep, signed, pluginRoute) ?: projected
+            runController.throwIfCancelled()
             var roundInputTokens: Int? = null
             var roundUsage: AgentTokenUsage? = null
             var stepStartedAtMs = monotonicNowMs()
@@ -204,15 +245,23 @@ internal class AgentLoop(
             var responseStartedAtMs: Long? = null
             var lastTextBlockIndex: Int? = null
             var lastTextBlockChars = 0
+            val diveStream = if (mapleDive) MapleDiveStream() else null
             val reasoningLengthBeforeRound = accumulatedReasoning.length
+            val inference = if (mapleDive && purpose.allowsTools && !config.usesHostedWebSearch)
+                runController.DiveInference() else null
+            var interrupted = false
+            var attempt = round
             val completedRound = try {
                 modelRetry.complete(
                     initialRound = round,
                     request = ProviderRequest(config, requestMessages, roundTools, sessionId, purpose, pendingToolResultImages),
                     provider = provider,
-                    controller = runController,
+                    controller = inference?.request ?: runController,
                     onEvent = { event ->
+                        diveStream?.flush(onEvent)
                         if (event is AgentEvent.RoundStarted) {
+                            attempt = event.round
+                            diveStream?.reset()
                             roundInputTokens = null
                             roundUsage = null
                             stepStartedAtMs = monotonicNowMs()
@@ -229,6 +278,8 @@ internal class AgentLoop(
                         onEvent(event)
                     },
                     onProviderEvent = { attemptRound, providerEvent ->
+                        if (providerEvent is ProviderEvent.HostedToolStarted) inference?.commit()
+                        if (inference?.request?.isCancelled == true) inference.request.throwIfCancelled()
                         if (!purpose.allowsTools && (providerEvent is ProviderEvent.HostedToolStarted ||
                                 providerEvent is ProviderEvent.BlockStart && providerEvent.kind == AssistantBlockKind.TOOL_CALL)) {
                             throw AgentModelFailure(
@@ -329,18 +380,42 @@ internal class AgentLoop(
                             lastTextBlockIndex = providerEvent.index
                             lastTextBlockChars = providerEvent.content.length
                         }
+                        if (providerEvent is ProviderEvent.RequestStarted) {
+                            diveStream?.reset()
+                            fileWriteScanners.clear()
+                            streamedInvocationNames.clear()
+                            thinkingSplitters.clear()
+                        }
                         if (providerEvent !is ProviderEvent.Usage) {
-                            providerEvent.toAgentEvent(attemptRound)?.let(onEvent)
+                            providerEvent.toAgentEvent(attemptRound, diveStream)?.let { projected ->
+                                if (diveStream == null) onEvent(projected)
+                                else diveStream.publish(projected, monotonicNowMs(), onEvent)
+                            }
+                        }
+                        if (providerEvent is ProviderEvent.BlockEnd && providerEvent.kind == AssistantBlockKind.TOOL_CALL) {
+                            diveStream?.endTool(attemptRound, providerEvent)
+                            fileWriteScanners.remove(attemptRound to providerEvent.index)
+                            streamedInvocationNames.remove(attemptRound to providerEvent.index)
                         }
                     },
                     discardAttemptReasoning = { accumulatedReasoning.setLength(reasoningLengthBeforeRound) },
                 ).also { response ->
+                    diveStream?.flush(onEvent)
                     rejectContentFilter(response.response)
                     if (purpose == ProviderRequestPurpose.CHAT) validateChatResponse(response.response)
                 }
+            } catch (cancelled: AgentRunCancelledException) {
+                runController.throwIfCancelled()
+                if (inference?.request?.isCancelled != true || !runController.hasPendingSteering) throw cancelled
+                interrupted = true
+                accumulatedReasoning.setLength(reasoningLengthBeforeRound)
+                thinkingBlockStartMs.keys.removeAll { it.first >= round }
+                round = attempt + 1
+                continue
             } finally {
-                // 同一回合的重试仍需原始观察；整个回合结束后才移除截图。
-                clearPendingToolImages()
+                inference?.close()
+                // 改口后的请求继续消费最后一次真实观察，避免重放动作或重复读屏。
+                if (!interrupted) clearPendingToolImages()
             }
             val completedAtMs = monotonicNowMs()
             val stepLlmMs = (completedAtMs - stepStartedAtMs).coerceAtLeast(0L)
@@ -371,10 +446,18 @@ internal class AgentLoop(
             context.observeInputTokens(roundInputTokens)
             round = completedRound.round
             val providerResponse = completedRound.response
+            pluginContext?.onModelResponse(pluginRoute)
 
             runController.throwIfCancelled()
             val assistantMessage = providerResponse.assistantMessage
-            val toolCalls = AgentConversationCodec.parseToolCalls(assistantMessage)
+            val parsedCalls = AgentConversationCodec.parseToolCalls(assistantMessage)
+            val toolCalls = if (diveStream != null && providerResponse.stopReason == AssistantStopReason.TOOL_USE) {
+                diveStream.bind(round, parsedCalls)
+            } else parsedCalls
+            if (diveStream != null) logger?.debug {
+                "MapleDive round=$round llm_ms=$stepLlmMs ttft_ms=$stepTtftMs decode_ms=$stepDecodeMs " +
+                    "skipped_deltas=${diveStream.skippedDeltas} prepared=${toolCalls.singleOrNull()?.preparedPlan != null}"
+            }
             if (!purpose.allowsTools && toolCalls.isNotEmpty()) {
                 throw AgentModelFailure(
                     "REPLY_REWRITE_TOOL_CALL",
@@ -425,21 +508,68 @@ internal class AgentLoop(
                 stepPromptTokens = roundInputTokens,
             )
             if (!accumulatedUsage.isEmpty) {
-                onEvent(AgentEvent.UsageReceived(round = round, usage = accumulatedUsage))
+                onEvent(AgentEvent.UsageReceived(
+                    round = round,
+                    usage = accumulatedUsage,
+                    requestUsage = roundUsage,
+                    requestModel = config.model,
+                    requestProvider = config.providerId.takeIf { it.isNotBlank() },
+                    requestInputIncludesCache = when (config.providerType) {
+                        ProviderTypes.OPENAI_COMPATIBLE, ProviderTypes.GEMINI -> true
+                        ProviderTypes.ANTHROPIC -> false
+                        else -> null
+                    },
+                ))
             }
 
+            var planReply: String? = null
+            var showCaption = true
             if (toolCalls.isNotEmpty()) {
                 val outcomes = executeToolBatch(round, toolCalls, providerResponse.stopReason)
-                toolCalls.mapTo(turnToolNames) { it.name }
+                toolStep++
+                outcomes.map { it.call.name }
+                    .filterNot { it == AgentToolDiscovery.SEARCH || it == AgentToolDiscovery.INVOKE }
+                    .let(turnToolNames::addAll)
                 outcomes.forEach { outcome ->
                     collectLocalWebSources(outcome)
                     appendMessage(AgentConversationCodec.toolResultMessage(outcome.call, outcome.result))
                 }
                 publishTranscript()
                 appendToolImages(round, outcomes)
+                outcomes.filter { it.call.name == UserQuestion.TOOL_NAME }.forEach { outcome ->
+                    UserQuestionSnapshot.decode(outcome.result.command)?.answer?.let { answer ->
+                        if (!deliveredQuestionAnswers.add(outcome.call.id)) return@let
+                        appendMessageBeforePendingObservation(
+                            AgentConversationCodec.userTextMessage(answer.message).put(
+                                "_eta_message_id", UserQuestion.answerMessageId(operationId, outcome.call.id),
+                            ),
+                        )
+                        context.userAppended(supplement = false)
+                    }
+                }
                 publishTranscript()
-                round += 1
-                continue
+                // 只允许单独的已验证计划，前面至多一次单独读屏。正文、插话和签名链仍交回模型。
+                val single = outcomes.singleOrNull()
+                canFinishPlan = canFinishPlan && single != null && !single.result.isError &&
+                    (assistantMessage.isNull("content") || assistantMessage.optString("content").isBlank()) &&
+                    lastTextBlockChars == 0 && supplementIndex == 0 && backgroundResultIndex == 0 &&
+                    !runController.hasPendingSteering && backgroundWork?.hasPending() != true &&
+                    !signed && !SignedToolContext.hasPendingResponse(messages)
+                if (canFinishPlan && single != null && single.result.images.isEmpty() &&
+                    toolCalls.single().name == single.call.name &&
+                    (single.call.name == MapleDivePlan.NAME || single.call.name == "launch_app" && round == 1)
+                ) {
+                    planReply = single.result.verifiedPlanReply
+                    if (planReply != null) {
+                        showCaption = runCatching { JSONObject(single.call.argumentsJson).opt("show_caption") != false }
+                            .getOrDefault(true)
+                    }
+                }
+                canFinishPlan = canFinishPlan && round == 1 && single?.call?.name == "observe_screen"
+                if (planReply == null) {
+                    round += 1
+                    continue
+                }
             }
 
             if (lastTextBlockIndex != null && (fetchedWebSources.isNotEmpty() || searchedWebSources.isNotEmpty())) {
@@ -490,7 +620,20 @@ internal class AgentLoop(
                 continue
             }
 
-            val content = assistantMessage.optString("content").trim()
+            // 与普通结束共用后台、目标和插话的原子收尾。仅投影正文，不虚构模型请求或用量。
+            if (planReply != null) {
+                runController.throwIfCancelled()
+                round += 1
+                appendMessage(JSONObject().put("role", "assistant").put("content", planReply)
+                    .put("_eta_message_id", "assistant-$operationId-$round"))
+                if (showCaption) {
+                    val kind = AgentEvent.AssistantBlockKind.TEXT
+                    onEvent(AgentEvent.AssistantBlockStart(round, kind, 0))
+                    onEvent(AgentEvent.AssistantBlockDelta(round, kind, 0, planReply.length, planReply))
+                    onEvent(AgentEvent.AssistantBlockEnd(round, kind, 0, contentChars = planReply.length))
+                }
+            }
+            val content = planReply ?: assistantMessage.optString("content").trim()
             if (content.isBlank() || content == "null") {
                 val finishReason = assistantMessage.optString("finish_reason")
                 val message = if (finishReason.isNotBlank()) {
@@ -517,6 +660,7 @@ internal class AgentLoop(
                 content = content,
                 reasoningContent = reasoningSnapshot(),
                 sensitiveToolCallIds = sensitiveToolCallIds.toSet(),
+                showCaption = showCaption,
             )
         }
     }
@@ -554,7 +698,7 @@ internal class AgentLoop(
 
     private fun validateChatResponse(response: ProviderResponse) {
         val message = response.assistantMessage
-        if (AgentConversationCodec.parseToolCalls(message).isNotEmpty()) return
+        if ((message.optJSONArray("tool_calls")?.length() ?: 0) > 0) return
         val content = message.optString("content").trim()
         if (content.isNotBlank() && content != "null") return
         throw when (response.stopReason) {
@@ -669,12 +813,18 @@ internal class AgentLoop(
         }
     }
 
-    private fun steeringPrompt(supplement: String): String =
-        "用户补充指令：$supplement\n\n请基于当前任务上下文继续执行，不要从头重复已经完成或已经验证过的操作。"
+    private fun steeringPrompt(supplement: AgentRunController.SteeringMessage): String {
+        val instruction = supplement.text.ifBlank { "请结合附图继续处理。" }
+        return "用户补充指令：$instruction\n\n以这次补充为准。若用户取消、暂停或改变方向，停止不再适用的工作；其余部分复用仍有效的结果，操作状态不明时先核实。"
+    }
 
-    private fun steeringMessage(supplement: String): JSONObject =
-        AgentConversationCodec.userTextMessage(steeringPrompt(supplement))
+    private fun steeringMessage(supplement: AgentRunController.SteeringMessage): JSONObject =
+        AgentConversationCodec.userMessage(steeringPrompt(supplement), supplement.images)
             .put("_eta_message_id", "user-$operationId-supplement-${++supplementIndex}")
+            .also {
+                skillReferences?.bind(it.getString("_eta_message_id"), supplement.text)
+                mcpReferences?.bind(it.getString("_eta_message_id"), supplement.text)
+            }
             .put("_eta_steering", true)
 
     private fun executeToolBatch(
@@ -698,17 +848,40 @@ internal class AgentLoop(
         }
 
         val outcomes = mutableListOf<ToolOutcome>()
+        val resolvedCalls = toolCalls.map { call -> runCatching { resolveToolCall?.invoke(call) ?: call } }
+        var screenActionIssued = false
         var index = 0
         while (index < toolCalls.size) {
-            val current = toolCalls[index]
+            val current = resolvedCalls[index].getOrElse { error ->
+                outcomes += rejectedToolOutcome(round, toolCalls[index], "INVALID_TOOL_ARGUMENTS", error.message ?: "Invalid tool invocation")
+                index += 1
+                return@getOrElse null
+            } ?: continue
+            if (mapleDive && (current.name == MapleDivePlan.NAME || AgentToolRequirements.requiresGuiControl(current.name))) {
+                runController.throwIfCancelled()
+                val action = current.name in screenMutationsWithoutSnapshot || AgentToolRequirements.requiresFreshObservation(current.name)
+                val interrupted = runController.hasPendingSteering
+                if (interrupted || (action && screenActionIssued)) {
+                    outcomes += if (interrupted) {
+                        rejectedToolOutcome(round, current, "PLAN_INTERRUPTED",
+                            AppStrings.get(R.string.maple_dive_step_interrupted, "已收到新指令，未执行这一步。"))
+                    } else {
+                        rejectedToolOutcome(round, current, "FRESH_SCREEN_REQUIRED",
+                            AppStrings.get(R.string.maple_dive_fresh_screen, "未执行这一步。请先核对上一步结果和当前页面。"))
+                    }
+                    index++
+                    continue
+                }
+                if (action) screenActionIssued = true
+            }
             if (current.name == AgentSubagentToolCatalog.TOOL_NAME && current.name in availableToolNames) {
                 val parallelBatch = mutableListOf<AgentModelClient.ToolCall>()
                 while (
                     index < toolCalls.size &&
-                    toolCalls[index].name == AgentSubagentToolCatalog.TOOL_NAME &&
-                    toolCalls[index].name in availableToolNames
+                    resolvedCalls[index].getOrNull()?.name == AgentSubagentToolCatalog.TOOL_NAME &&
+                    resolvedCalls[index].getOrNull()?.name in availableToolNames
                 ) {
-                    parallelBatch += toolCalls[index].copy(round = round)
+                    parallelBatch += resolvedCalls[index].getOrThrow().copy(round = round)
                     index += 1
                 }
                 if (parallelBatch.size == 1) {
@@ -824,6 +997,7 @@ internal class AgentLoop(
                     .toString(),
             )
         }
+        runController.throwIfCancelled()
         turnMetrics.recordToolMs((monotonicNowMs() - toolStartMs).coerceAtLeast(0L))
         if (result.sensitive || AgentSensitiveToolPolicy.isSensitive(roundCall.name)) {
             sensitiveToolCallIds += roundCall.id
@@ -875,10 +1049,12 @@ internal class AgentLoop(
                 imageCount = result.images.size,
                 imageBytes = result.images.sumOf { it.bytes },
                 success = traceFormatter.isSuccessResult(result),
-                // 写文件工具把解析后的路径带回界面，供“打开”与每轮文件汇总使用。
+                // 写文件工具把解析后的路径与改动摘要带回界面，供工具行的增删统计、预览、
+                // “打开”与每轮文件汇总使用。
                 command = result.command
-                    ?: io.github.mangi.eta.agent.model.format.AgentFileReference
-                        .fromToolResult(toolCall.name, result.content)?.encode(),
+                    ?: io.github.mangi.eta.agent.model.format.AgentFileChange
+                        .command(toolCall.name, toolCall.argumentsJson, result.content),
+                presentationJson = result.presentationJson,
             )
         )
     }
@@ -928,34 +1104,71 @@ internal class AgentLoop(
         }
     }
 
-    private fun ProviderEvent.toAgentEvent(round: Int): AgentEvent? =
-        when (this) {
+    private fun ProviderEvent.toAgentEvent(round: Int, dive: MapleDiveStream?): AgentEvent? {
+        return when (this) {
             ProviderEvent.RequestStarted -> AgentEvent.ProviderRequestStarted(round)
             is ProviderEvent.ResponseHeaders -> AgentEvent.ProviderResponseStarted(round, httpCode)
-            is ProviderEvent.BlockStart -> AgentEvent.AssistantBlockStart(
-                round = round,
-                kind = kind.toRuntimeKind(),
-                index = index,
-                blockId = blockId,
-                name = name,
-                startedAtEpochMs = if (kind == AssistantBlockKind.THINKING) System.currentTimeMillis() else null,
-            )
-            is ProviderEvent.BlockDelta -> AgentEvent.AssistantBlockDelta(
-                round = round,
-                kind = kind.toRuntimeKind(),
-                index = index,
-                deltaChars = delta.length,
-                delta = delta,
-            )
+            is ProviderEvent.BlockStart -> {
+                // 同一轮重试会重新开块：写文件工具（或还不知道名字的工具块）从零开始数行。
+                if (kind == AssistantBlockKind.TOOL_CALL && (name.isNullOrBlank() || name == AgentToolDiscovery.INVOKE ||
+                        name in io.github.mangi.eta.agent.model.format.AgentFileReference.WRITING_TOOLS)
+                ) {
+                    fileWriteScanners[round to index] =
+                        io.github.mangi.eta.agent.model.format.AgentFileWriteArgumentScanner(wrapped = name == AgentToolDiscovery.INVOKE)
+                } else {
+                    fileWriteScanners.remove(round to index)
+                }
+                streamedInvocationNames.remove(round to index)
+                if (kind == AssistantBlockKind.THINKING) thinkingSplitters.remove(round to index)
+                AgentEvent.AssistantBlockStart(
+                    round = round,
+                    kind = kind.toRuntimeKind(),
+                    index = index,
+                    blockId = blockId,
+                    name = name,
+                    startedAtEpochMs = if (kind != AssistantBlockKind.TEXT) System.currentTimeMillis() else null,
+                )
+            }
+            is ProviderEvent.BlockDelta -> {
+                val scanner = if (kind == AssistantBlockKind.TOOL_CALL) fileWriteScanners[round to index] else null
+                val writeProgress = scanner?.consume(delta)
+                scanner?.toolName?.takeIf { it in availableToolNames && streamedInvocationNames[round to index] != it }?.let { actualName ->
+                    streamedInvocationNames[round to index] = actualName
+                    onEvent(AgentEvent.AssistantBlockStart(round, kind.toRuntimeKind(), index, name = actualName))
+                }
+                // 工具名可能迟到，或由 tool_invoke 包裹。只传写入进度和块尾字数，不把参数分片送入 IPC。
+                val toolStream = dive?.takeIf { kind == AssistantBlockKind.TOOL_CALL }
+                if (toolStream != null && writeProgress == null) {
+                    toolStream.skipDelta()
+                    return null
+                }
+                // 思考按到达停顿分条显示（见 AgentThinkingPauseSplitter）；模型上下文仍用原始增量。
+                val shown = if (kind == AssistantBlockKind.THINKING) {
+                    thinkingSplitters
+                        .getOrPut(round to index) { io.github.mangi.eta.agent.model.format.AgentThinkingPauseSplitter() }
+                        .accept(delta, monotonicNowMs())
+                } else {
+                    delta
+                }
+                AgentEvent.AssistantBlockDelta(
+                    round = round,
+                    kind = kind.toRuntimeKind(),
+                    index = index,
+                    deltaChars = shown.length,
+                    delta = if (toolStream != null) "" else shown,
+                    writeProgress = writeProgress,
+                )
+            }
             is ProviderEvent.BlockEnd -> AgentEvent.AssistantBlockEnd(
                 round = round,
                 kind = kind.toRuntimeKind(),
                 index = index,
                 blockId = blockId,
-                name = name,
+                name = streamedInvocationNames[round to index] ?: name,
                 contentChars = content.length,
-                replacementContent = content.takeIf { replaceContent },
+                replacementContent = content.takeIf { replaceContent && (dive == null || kind != AssistantBlockKind.TOOL_CALL) },
                 elapsedMs = if (kind == AssistantBlockKind.THINKING) {
+                    thinkingSplitters.remove(round to index)
                     val startedAt = thinkingBlockStartMs.remove(round to index)
                     // 撤下的占位块按 0 秒结束：没有内容又是 0 秒的思考行由投影层移除。
                     if (discarded) {
@@ -982,6 +1195,7 @@ internal class AgentLoop(
             )
             is ProviderEvent.Completed -> null
         }
+    }
 
     private fun AssistantBlockKind.toRuntimeKind(): AgentEvent.AssistantBlockKind =
         when (this) {

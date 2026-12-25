@@ -7,6 +7,10 @@ package io.github.mangi.eta.core
 object MapleBrand {
     const val APP_NAME = "Maple Code"
     const val SERVICE_NAME = "Maple_AI"
+    const val SOURCE_URL = "https://github.com/FengQiuFQ/Maple_Code"
+    const val ETA_SOURCE_URL = "https://github.com/Mangi-11/Eta"
+    const val DSH_GO_SOURCE_URL = "https://github.com/ccch1mneyyy/dsh-Go"
+    const val WIRELESS_DEBUGGING_SOURCE_URL = "https://github.com/wangzan101/Mika"
 
     /** 账户、余额、密钥等管理接口所在站点。 */
     const val ACCOUNT_BASE_URL = "https://mapleai.dev"
@@ -23,6 +27,8 @@ object MapleBrand {
     const val CONSOLE_URL = "$ACCOUNT_BASE_URL/dashboard"
     const val WALLET_URL = "$ACCOUNT_BASE_URL/wallet"
     const val SUPPORT_URL = "$ACCOUNT_BASE_URL/about"
+    const val TERMS_URL = "$ACCOUNT_BASE_URL/legal/terms"
+    const val ACCEPTABLE_USE_URL = "$ACCOUNT_BASE_URL/legal/aup"
 
     /** 官方 Telegram 频道的用户名：关于页的频道入口；T3 宣布了新版本但没给出可用下载地址时也打开这里。 */
     const val TELEGRAM_CHANNEL = "MapleAutumn"
