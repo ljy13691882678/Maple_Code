@@ -5,6 +5,7 @@ import io.github.mangi.eta.data.model.Model
 import io.github.mangi.eta.data.model.OpenAiCompatibleProviderSetting
 import io.github.mangi.eta.data.model.ProviderAuthModes
 import io.github.mangi.eta.data.model.ProviderModel
+import io.github.mangi.eta.data.model.ReasoningEffort
 import io.github.mangi.eta.data.model.SubagentModelChoice
 import io.github.mangi.eta.data.repository.RuntimeConfigRepository
 import org.json.JSONArray
@@ -66,6 +67,25 @@ class SubagentModelChoiceTest {
         assertEquals("id-$offset", last.getJSONArray("models").getJSONObject(0).getString("model_id"))
         assertEquals(70, first.getJSONArray("models").length() + last.getJSONArray("models").length())
         assertFalse(last.has("next_offset"))
+    }
+
+    @Test fun taskEffortIsStrictOptionalAndCannotBeReassignedOnResume() {
+        val args = JSONObject().put("provider_id", "other").put("model_id", "other/chat")
+        assertEquals(SubagentModelChoice("other", "other/chat"), AgentSubagentToolCatalog.modelChoice(args))
+        for (effort in listOf(ReasoningEffort.DEFAULT, ReasoningEffort.HIGH, ReasoningEffort.OFF)) {
+            args.put("reasoning_effort", effort.wireValue)
+            assertEquals(SubagentModelChoice("other", "other/chat", effort), AgentSubagentToolCatalog.modelChoice(args))
+        }
+        for (invalid in listOf("ultra", "", "HIGH", 12, JSONObject.NULL)) {
+            args.put("reasoning_effort", invalid)
+            assertThrows(IllegalArgumentException::class.java) { AgentSubagentToolCatalog.modelChoice(args) }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            AgentSubagentToolCatalog.modelChoice(JSONObject().put("reasoning_effort", "low"))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            AgentSubagentToolCatalog.modelChoice(JSONObject().put("resume", "sub_1").put("reasoning_effort", "high"))
+        }
     }
 
     @Test fun choiceIsOptionalPairedAndBoundToTheResumableChildOnly() {

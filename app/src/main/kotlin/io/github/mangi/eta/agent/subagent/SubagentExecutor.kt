@@ -48,6 +48,16 @@ internal class SubagentExecutor(
     /** 已转到后台、结果尚未被主循环取走的子代理数。 */
     private var pendingBackground = 0
 
+    fun previewConfig(toolCall: AgentModelClient.ToolCall): AgentModelClient.ModelConfig {
+        val args = JSONObject(toolCall.argumentsJson)
+        val choice = AgentSubagentToolCatalog.modelChoice(args)
+        val id = args.optString("resume").trim()
+        val saved = if (id.isEmpty()) null else requireNotNull(SubagentSessionStore.get(conversationKey, id)) {
+            "The subagent is unavailable in this conversation."
+        }
+        return configProvider(saved?.modelChoice ?: choice)
+    }
+
     fun execute(
         parentRound: Int,
         toolCall: AgentModelClient.ToolCall,
@@ -95,6 +105,9 @@ internal class SubagentExecutor(
         val resolvedConfig = runCatching { configProvider(existing?.modelChoice ?: choice) }.getOrElse { throwable ->
             return errorResult("SUBAGENT_CONFIG_ERROR", throwable.message ?: "无法加载子代理模型配置")
         }
+        if (toolCall.subagentExpectedConfig?.let { it != resolvedConfig } == true) {
+            return errorResult("SUBAGENT_CONFIG_CHANGED", "The approved configuration changed. Review a new assignment.")
+        }
         val entry: SubagentSessionStore.Entry
         val priorHistory: List<AgentModelClient.ConversationMessage>
         if (existing != null) {
@@ -128,6 +141,7 @@ internal class SubagentExecutor(
         val modelLabel = listOf(
             resolvedConfig.providerName,
             resolvedConfig.modelDisplayName.ifBlank { resolvedConfig.model },
+            resolvedConfig.effectiveReasoningEffort.displayName,
         ).filter(String::isNotBlank).joinToString(" / ")
         val tracker = StepTracker(
             subagentId = subagentId,

@@ -37,6 +37,7 @@ import io.github.mangi.eta.agent.scheduler.ScheduledTaskToolExecutor
 import io.github.mangi.eta.agent.subagent.AgentSubagentToolCatalog
 import io.github.mangi.eta.agent.subagent.SubagentBackgroundRegistry
 import io.github.mangi.eta.agent.subagent.SubagentExecutor
+import io.github.mangi.eta.agent.subagent.SubagentDispatchReview
 import io.github.mangi.eta.agent.mcp.McpRunSnapshot
 import io.github.mangi.eta.agent.mcp.McpToolExecutor
 import io.github.mangi.eta.agent.mcp.RoutingToolExecutor
@@ -52,6 +53,7 @@ import io.github.mangi.eta.agent.skill.SkillReferenceProjection
 import io.github.mangi.eta.agent.skill.PublicGitHubSkillSource
 import io.github.mangi.eta.agent.tool.AgentLocalTools
 import io.github.mangi.eta.agent.question.UserQuestion
+import io.github.mangi.eta.agent.question.UserQuestionSnapshot
 import io.github.mangi.eta.agent.widget.InlineWidget
 import io.github.mangi.eta.agent.widget.InlineWidgetToolCatalog
 import io.github.mangi.eta.agent.widget.InlineWidgetToolExecutor
@@ -491,18 +493,20 @@ internal class AgentRuntimeRunExecutor(
                 request.config.subagentTools &&
                     (currentPermissions().subagentTools || request.config.ultraMode)
             }
+            val resolveSubagentConfig: (io.github.mangi.eta.data.model.SubagentModelChoice?) -> AgentModelClient.ModelConfig = { choice ->
+                val raw = runBlocking { RuntimeConfigRepository.subagentRuntimeConfig(request.config, choice) }
+                AgentRuntimePolicy.constrain(raw, currentPermissions())
+            }
             val subagentExecutor = SubagentExecutor(
                 conversationKey = browserKey,
                 parentController = runController,
                 modelListProvider = { offset ->
-                    AgentSubagentToolCatalog.modelPage(runBlocking { RuntimeConfigRepository.subagentModels() }, offset)
-                },
-                configProvider = { choice ->
-                    val rawSubagentConfig = runBlocking {
-                        RuntimeConfigRepository.subagentRuntimeConfig(request.config, choice)
+                    AgentSubagentToolCatalog.modelPage(runBlocking { RuntimeConfigRepository.subagentModels() }, offset) {
+                        RuntimeConfigRepository.reasoningCapabilities(it.provider, it.model)?.selectableEfforts
+                            ?: listOf(io.github.mangi.eta.data.model.ReasoningEffort.DEFAULT)
                     }
-                    AgentRuntimePolicy.constrain(rawSubagentConfig, currentPermissions())
                 },
+                configProvider = resolveSubagentConfig,
                 capabilitiesProvider = { AgentToolCapabilities.capture(appContext, mapleDive) },
                 baseToolExecutor = gatedExecutor,
                 skillContext = skillContext,
@@ -649,8 +653,11 @@ internal class AgentRuntimeRunExecutor(
                         )
                     } else if (call.name == AgentSubagentToolCatalog.PROFILE_TOOL_NAME) {
                         subagentExecutor.executeProfileManagement(call)
-                    } else {
+                    } else if (call.subagentApproved) {
                         subagentExecutor.execute(call.round, call)
+                    } else {
+                        AgentModelClient.ToolResult(JSONObject().put("ok", false)
+                            .put("code", "SUBAGENT_NOT_APPROVED").toString())
                     }
                 } else if (taskToolExecutor != null && taskToolExecutor.handles(call.name)) {
                     taskToolExecutor.execute(call)
@@ -734,6 +741,54 @@ internal class AgentRuntimeRunExecutor(
                 goalContinuation = goalContinuation,
                 // 只有普通对话轮次接收后台子代理结果；其他操作不开放子代理工具。
                 backgroundWork = subagentExecutor.takeIf { request.operation == AgentRuntimeWire.OP_CHAT },
+                reviewSubagentBatch = review@{ batch ->
+                    if (!subagentAllowed() || !questionToolEnabled || isVoiceOverlay ||
+                        !Prefs.isToolEnabled(UserQuestion.TOOL_NAME) ||
+                        !Prefs.isToolEnabled(AgentSubagentToolCatalog.TOOL_NAME)
+                    ) return@review null
+                    val candidates = runBlocking { RuntimeConfigRepository.subagentModels() }.map { (site, model) ->
+                        SubagentDispatchReview.Route(site.id, model.id,
+                            "${site.name} / ${model.displayName.ifBlank { model.modelId }}",
+                            RuntimeConfigRepository.reasoningCapabilities(site, model)?.selectableEfforts
+                                ?: listOf(io.github.mangi.eta.data.model.ReasoningEffort.DEFAULT),
+                        )
+                    }
+                    val review = try {
+                        SubagentDispatchReview(candidates, batch) { call -> subagentExecutor.previewConfig(call) }
+                    } catch (_: IllegalArgumentException) {
+                        return@review null
+                    }
+                    val questionnaire = review.questionnaire
+                    // A local, reserved UUID rather than a model-supplied call ID binds this card to its replies.
+                    val id = "dispatch-" + java.util.UUID.randomUUID().toString()
+                    val round = batch.first().round
+                    val questionCall = AgentModelClient.ToolCall(id, UserQuestion.TOOL_NAME,
+                        UserQuestion.json.encodeToString(io.github.mangi.eta.agent.question.UserQuestionnaire.serializer(), questionnaire), round)
+                    guiRun?.release()
+                    val result = try {
+                        session.userQuestions.execute(questionCall, validate = { review.approvedCalls(it.answers) }) {
+                            acceptEvent(session, AgentEvent.ToolStarted(round, id, UserQuestion.TOOL_NAME, "",
+                                UserQuestionSnapshot(questionnaire).encode()), archivedEvents, entrySurfaceGuard, checkpointRecorder)
+                        }
+                    } finally {
+                        io.github.mangi.eta.agent.phone.PhoneTaskMonitor.touch(request.runId)
+                    }
+                    val snapshot = UserQuestionSnapshot.decode(result.command)
+                    val approved = runCatching { snapshot?.answer?.answers?.let(review::approvedCalls) }.getOrNull()
+                    runController.throwIfCancelled()
+                    acceptEvent(session, AgentEvent.ToolFinished(round, id, UserQuestion.TOOL_NAME, "",
+                        0, 0, success = approved != null, command = result.command),
+                        archivedEvents, entrySurfaceGuard, checkpointRecorder)
+                    try {
+                        approved?.map { call ->
+                            // Re-resolve edited choices before launching the batch.
+                            val expected = call.subagentExpectedConfig ?: subagentExecutor.previewConfig(call)
+                            call.copy(subagentApproved = true, subagentExpectedConfig = expected)
+                        }
+                    } catch (_: IllegalArgumentException) {
+                        null
+                    }
+                },
                 toolExecutor = runToolExecutor,
                 images = request.images,
                 history = request.history,

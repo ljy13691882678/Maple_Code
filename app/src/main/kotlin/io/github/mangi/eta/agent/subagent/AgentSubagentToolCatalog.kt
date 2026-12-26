@@ -2,6 +2,7 @@ package io.github.mangi.eta.agent.subagent
 
 import io.github.mangi.eta.agent.model.catalog.AgentToolSchema
 import io.github.mangi.eta.data.model.ProviderModel
+import io.github.mangi.eta.data.model.ReasoningEffort
 import io.github.mangi.eta.data.model.SubagentModelChoice
 import org.json.JSONArray
 import org.json.JSONObject
@@ -16,27 +17,44 @@ internal object AgentSubagentToolCatalog {
     val names = setOf(TOOL_NAME, PROFILE_TOOL_NAME)
     private const val MODEL_PAGE_SIZE = 50
 
+    internal const val REASONING_EFFORT = "reasoning_effort"
+
     fun modelChoice(args: JSONObject): SubagentModelChoice? {
-        if (args.isNull("provider_id") && args.isNull("model_id")) return null
-        require(args.optString("resume").isBlank()) { "resume reuses its model; omit provider_id and model_id." }
+        if (args.isNull("provider_id") && args.isNull("model_id") && !args.has(REASONING_EFFORT)) return null
+        require(args.optString("resume").isBlank()) {
+            "resume reuses its model and effort; omit provider_id, model_id and reasoning_effort."
+        }
         val provider = (args.opt("provider_id") as? String)?.trim()
         val model = (args.opt("model_id") as? String)?.trim()
         require(!provider.isNullOrBlank() && !model.isNullOrBlank()) {
             "Pass both provider_id and model_id from subagent_profile(action=list_models), or omit both."
         }
-        return SubagentModelChoice(provider, model)
+        val effort = if (args.has(REASONING_EFFORT)) {
+            requireNotNull(ReasoningEffort.entries.firstOrNull { it.wireValue == args.opt(REASONING_EFFORT) }) {
+                "Use an exact reasoning_effort from the selected entry's reasoning_efforts list."
+            }
+        } else null
+        return SubagentModelChoice(provider, model, effort)
     }
 
     /** 按需列出可选组合；只投影模型元数据，不把服务商配置写进工具或提示词。 */
-    fun modelPage(models: List<ProviderModel>, offset: Int): JSONObject {
+    fun modelPage(
+        models: List<ProviderModel>,
+        offset: Int,
+        selectableEfforts: (ProviderModel) -> List<ReasoningEffort> = {
+            it.model.effectiveReasoningCapabilities?.selectableEfforts ?: listOf(ReasoningEffort.DEFAULT)
+        },
+    ): JSONObject {
         val page = models.drop(offset).take(MODEL_PAGE_SIZE)
         val items = JSONArray()
-        for ((provider, model) in page) {
+        for (entry in page) {
+            val (provider, model) = entry
             items.put(JSONObject()
                 .put("provider_id", provider.id)
                 .put("provider", provider.name)
                 .put("model_id", model.id)
                 .put("model", model.modelId)
+                .put("reasoning_efforts", JSONArray(selectableEfforts(entry).map { it.wireValue }))
                 .apply {
                     if (model.displayName != model.modelId) put("name", model.displayName)
                     model.toolCall?.let { put("tools", it) }
@@ -68,9 +86,10 @@ internal object AgentSubagentToolCatalog {
         val description = buildString {
             append("Delegate a self-contained subtask. A fresh subagent has no parent chat history but shares the workspace. ")
             append("Include the goal, relevant facts and paths, scope, constraints and expected evidence.\n")
+            append("- In interactive chat, these calls are held for user review before any worker starts. Explain the plan first. If review is declined, do not retry until the user asks. Verify worker evidence before reporting completion.\n")
             append("- Group independent `subagent` calls consecutively in one turn for parallel execution. Assign disjoint write scopes. Keep dependent steps in order.\n")
             append("- Use `run_in_background` when you can continue other work. The user can also background a call. Status `background` is not completion: the result arrives automatically. Do not duplicate or resume pending work.\n")
-            append("- For new tasks you may choose a suitable model per call. Discover subagent_profile(action=list_models) via tool_search if needed. Copy both IDs from one entry, or omit both for the user's default. Resume keeps the original choice.\n")
+            append("- For new tasks you may choose a suitable model per call. Discover subagent_profile(action=list_models) via tool_search if needed. Copy both IDs and optionally a reasoning_effort from the same entry, or omit all three for the user's defaults. Resume keeps the original choice.\n")
             append("- To follow up, pass the returned `subagent_id` as `resume` with a new prompt and description, omitting `subagent_type`, `role` and `tools`. Verify and integrate findings before replying.\n\n")
             append("Presets (or use a new kebab-case `subagent_type` for an ephemeral role):\n")
             append(profileLines)
@@ -130,6 +149,12 @@ internal object AgentSubagentToolCatalog {
             .put(
                 "model_id",
                 JSONObject().put("type", "string").put("description", "Exact model_id from the same entry, not the display name."),
+            )
+            .put(
+                REASONING_EFFORT,
+                JSONObject().put("type", "string")
+                    .put("enum", JSONArray(ReasoningEffort.entries.map { it.wireValue }))
+                    .put("description", "Optional per-task effort from the selected model's reasoning_efforts; requires both IDs and a fresh delegation."),
             )
             .put(
                 "run_in_background",

@@ -146,6 +146,7 @@ internal object AgentModelClient {
         toolFilter: ((JSONArray) -> JSONArray)? = null,
         goalContinuation: AgentGoalContinuation? = null,
         backgroundWork: AgentBackgroundWork? = null,
+        reviewSubagentBatch: ((List<ToolCall>) -> List<ToolCall>?)? = null,
         onContextSnapshot: (AgentContextSnapshot) -> Unit = {},
         onTranscript: (List<ConversationMessage>) -> Unit = {},
         onEvent: (AgentEvent) -> Unit = {}
@@ -352,6 +353,7 @@ internal object AgentModelClient {
             resolveToolCall = discovery::resolve,
             goalContinuation = goalContinuation.takeUnless { rewriteReply || compactOnly },
             backgroundWork = backgroundWork.takeUnless { rewriteReply || compactOnly },
+            reviewSubagentBatch = reviewSubagentBatch,
             mapleDive = dive,
             logger = logger,
         )
@@ -547,6 +549,9 @@ internal object AgentModelClient {
         val planLaunchAvailable: Boolean = false,
         /** 计划需要下一轮推理时，只在最后一个写操作同时采集画面。 */
         val planFeedback: Boolean = false,
+        /** 本地确认结果，不接受模型参数。 */
+        val subagentApproved: Boolean = false,
+        val subagentExpectedConfig: ModelConfig? = null,
     )
 
     data class ToolResult(

@@ -214,7 +214,13 @@ internal object RuntimeConfigRepository {
             buildRuntimeConfig(provider, model)
         } ?: primaryConfig
         val explicitEffort = settings.resolvedReasoningEffort
+        val taskEffort = choice?.reasoningEffort
         val effort = when {
+            taskEffort != null -> {
+                val options = base.reasoningCapabilities?.selectableEfforts ?: listOf(ReasoningEffort.DEFAULT)
+                require(taskEffort in options) { "The selected model does not support ${taskEffort.wireValue}." }
+                taskEffort
+            }
             explicitEffort != null -> {
                 val capabilities = base.reasoningCapabilities
                 when {
@@ -235,7 +241,7 @@ internal object RuntimeConfigRepository {
             subagentTools = false,
             // 子代理不再继续编排，Ultra 指引只属于父轮次。
             ultraMode = false,
-            thinkingEnabled = effort.enablesReasoning,
+            thinkingEnabled = effort.enablesReasoning && (taskEffort == null || base.reasoningCapabilities != null),
             reasoningEffort = effort,
             autoCompactionEnabled = primaryConfig.autoCompactionEnabled,
         )

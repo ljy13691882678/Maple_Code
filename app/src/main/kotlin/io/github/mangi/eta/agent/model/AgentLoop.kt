@@ -84,6 +84,7 @@ internal class AgentLoop(
     private val goalContinuation: AgentGoalContinuation? = null,
     /** 转到后台的子代理：结果在轮次边界送回模型；null 表示本次运行没有后台工作。 */
     private val backgroundWork: AgentBackgroundWork? = null,
+    private val reviewSubagentBatch: ((List<AgentModelClient.ToolCall>) -> List<AgentModelClient.ToolCall>?)? = null,
     private val mapleDive: Boolean = false,
     private val logger: AgentLogger? = null,
 ) {
@@ -884,11 +885,25 @@ internal class AgentLoop(
                     parallelBatch += resolvedCalls[index].getOrThrow().copy(round = round)
                     index += 1
                 }
-                if (parallelBatch.size == 1) {
-                    outcomes += executeTool(round, parallelBatch.single())
-                } else {
-                    outcomes += executeParallelSubagents(round, parallelBatch)
+                val approved = if (reviewSubagentBatch == null) parallelBatch else reviewSubagentBatch.invoke(parallelBatch)
+                runController.throwIfCancelled()
+                if (approved == null) {
+                    outcomes += parallelBatch.map { call ->
+                        rejectedToolOutcome(round, call, "SUBAGENT_NOT_APPROVED", AppStrings.get(
+                            R.string.maple_dispatch_declined,
+                            "Delegation not started: confirmation was declined or is unavailable.",
+                        ))
+                    }
+                    continue
                 }
+                check(approved.map { it.id to it.name } == parallelBatch.map { it.id to it.name })
+                val delegated = if (approved.size == 1) {
+                    listOf(executeTool(round, approved.single()))
+                } else {
+                    executeParallelSubagents(round, approved)
+                }
+                // The parent provider has seen the original call; do not rewrite its transcript.
+                outcomes += parallelBatch.zip(delegated) { original, outcome -> outcome.copy(call = original) }
             } else {
                 outcomes += executeTool(round, current.copy(round = round))
                 index += 1

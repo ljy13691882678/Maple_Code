@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="maple_dispatch_question">确认第 %1$s 项任务：%2$s</string>
+    <string name="maple_dispatch_resume">续接 %1$s</string>
+    <string name="maple_dispatch_custom">可填写已配置的组合：服务商 ID | 模型 ID | 思考强度。</string>
+    <string name="maple_dispatch_use">采用：%1$s</string>
+    <string name="maple_dispatch_cancel">取消本批任务</string>
+    <string name="maple_dispatch_declined">未启动委派：已取消或无法取得确认。</string>
+</resources>

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="maple_dispatch_question">Review task %1$s: %2$s</string>
+    <string name="maple_dispatch_resume">Resume %1$s</string>
+    <string name="maple_dispatch_custom">To enter any configured route: provider_id | model_id | effort.</string>
+    <string name="maple_dispatch_use">Use: %1$s</string>
+    <string name="maple_dispatch_cancel">Cancel this batch</string>
+    <string name="maple_dispatch_declined">Delegation not started: confirmation was declined or is unavailable.</string>
+</resources>

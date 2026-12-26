@@ -48,6 +48,31 @@ jobs:
           "-Peta.buildMetadata=${HEAD_SHA::7}"
           :app:lintDebug :app:testDebugUnitTest :app:assembleDebug
 
+      - name: 验证并保存手动构建的 Debug APK
+        if: github.event_name == 'workflow_dispatch' && success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apk=(app/build/outputs/apk/debug/MapleCode-v*.apk)
+          [[ ${#apk[@]} == 1 ]]
+          signer=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)
+          test -x "$signer"
+          "$signer" verify --print-certs "${apk[0]}"
+          cd "$(dirname "${apk[0]}")"
+          sha256sum "$(basename "${apk[0]}")" > SHA256SUMS.txt
+
+      - name: 上传手动构建的 Debug APK
+        if: github.event_name == 'workflow_dispatch' && success()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: maple-debug-${{ github.sha }}
+          path: |
+            app/build/outputs/apk/debug/MapleCode-v*.apk
+            app/build/outputs/apk/debug/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
       - name: 上传检查报告
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
