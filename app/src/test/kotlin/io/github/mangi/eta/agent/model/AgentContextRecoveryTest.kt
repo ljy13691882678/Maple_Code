@@ -76,7 +76,7 @@ class AgentContextRecoveryTest {
     }
 
     @Test
-    fun economySkipsFinalPaidCompactionAndPreservesTheContextSnapshot() {
+    fun economySkipsFinalPaidCompactionAndPreservesTheTranscript() {
         val calls = mutableListOf<ProviderRequestPurpose>()
         val result = AgentModelClient.complete(config, "继续",
             AgentModelClient.ToolExecutor { error("不应执行工具") },
@@ -87,7 +87,9 @@ class AgentContextRecoveryTest {
             })
         assertEquals(listOf(ProviderRequestPurpose.CHAT), calls)
         assertEquals("完成", result.content)
-        assertNotNull(result.contextSnapshot)
+        // No compaction happened, so the existing transcript path persists the full context.
+        assertNull(result.contextSnapshot)
+        assertEquals("完成", result.transcript.last().content)
     }
 
     @Test
