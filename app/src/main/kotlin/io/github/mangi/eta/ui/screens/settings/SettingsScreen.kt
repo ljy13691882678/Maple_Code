@@ -392,6 +392,15 @@ private fun SettingsHomeContent(
                         },
                     )
                 }
+                "economy_mode" -> {
+                    SwitchPref(
+                        context = host.context, prefs = host.agentPrefs,
+                        title = stringResource(R.string.maple_economy_title),
+                        summary = stringResource(R.string.maple_economy_summary),
+                        key = Prefs.Keys.AGENT_ECONOMY_MODE, icon = Icons.Rounded.Bolt,
+                        history = host.history, writeScope = host.scope, writeMutex = host.writes,
+                    )
+                }
                 "thinking" -> {
                     Column {
                         SwitchPreference(

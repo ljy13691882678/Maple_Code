@@ -2,6 +2,7 @@ package io.github.mangi.eta.agent.model.provider
 
 import io.github.mangi.eta.agent.runtime.AgentRunCancelledException
 import io.github.mangi.eta.agent.runtime.AgentRunController
+import io.github.mangi.eta.agent.runtime.AgentTokenUsage
 import io.github.mangi.eta.agent.runtime.ipc.AgentEvent
 import org.json.JSONArray
 import org.json.JSONObject
@@ -121,6 +122,47 @@ class AgentModelRetryTest {
         })
         assertEquals(2, result.round)
         assertEquals(listOf(2_000L), delays)
+    }
+
+    @Test
+    fun economyRetriesAnEmptyFailureOnceAndCountsBothRequests() {
+        val delays = mutableListOf<Long>()
+        val retry = AgentModelRetry(economy = true) { _, delay -> delays += delay }
+        val budget = ModelSpendBudget(maxRequests = 2)
+        var calls = 0
+        val failing = budget.wrap(provider { _, emit ->
+            calls++
+            emit(ProviderEvent.Usage(AgentTokenUsage(inputTokens = 40)))
+            throw SocketTimeoutException()
+        }, child = false)
+        assertThrows(AgentModelFailure::class.java) { complete(retry, failing) }
+        assertEquals(2, calls)
+        assertEquals(listOf(2_000L), delays)
+        val blocked = assertThrows(AgentModelFailure::class.java) { complete(retry, failing) }
+        assertEquals(ModelSpendBudget.RUN_LIMIT, blocked.code)
+        assertEquals(2, calls)
+    }
+
+    @Test
+    fun economyDoesNotReplayWhenTheProviderAlreadyGeneratedOutput() {
+        val retry = AgentModelRetry(economy = true) { _, _ -> fail("must not replay generated output") }
+        for (event in listOf(
+            ProviderEvent.BlockDelta(AssistantBlockKind.TEXT, 0, "partial"),
+            ProviderEvent.BlockEnd(AssistantBlockKind.TEXT, 0, content = "buffered"),
+            ProviderEvent.Usage(AgentTokenUsage(outputTokens = 1)),
+            ProviderEvent.Usage(AgentTokenUsage(reasoningTokens = 1)),
+        )) {
+            var calls = 0
+            val failure = assertThrows(AgentModelFailure::class.java) {
+                complete(retry, provider { _, emit ->
+                    calls++
+                    emit(event)
+                    throw SocketTimeoutException()
+                })
+            }
+            assertFalse(failure.retryable)
+            assertEquals(1, calls)
+        }
     }
 
     @Test

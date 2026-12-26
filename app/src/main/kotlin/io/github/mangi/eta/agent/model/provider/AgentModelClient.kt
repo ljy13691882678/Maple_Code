@@ -147,6 +147,8 @@ internal object AgentModelClient {
         goalContinuation: AgentGoalContinuation? = null,
         backgroundWork: AgentBackgroundWork? = null,
         reviewSubagentBatch: ((List<ToolCall>) -> List<ToolCall>?)? = null,
+        spendBudget: ModelSpendBudget? = null,
+        childBudget: Boolean = false,
         onContextSnapshot: (AgentContextSnapshot) -> Unit = {},
         onTranscript: (List<ConversationMessage>) -> Unit = {},
         onEvent: (AgentEvent) -> Unit = {}
@@ -299,7 +301,8 @@ internal object AgentModelClient {
             config = config,
             messages = messages,
             tools = initialVisibleTools,
-            provider = provider,
+            provider = spendBudget?.wrap(provider, childBudget) ?: provider,
+            modelRetry = if (spendBudget == null) AgentModelRetry() else AgentModelRetry(economy = true),
             // 目录可能保留短暂失效的能力，可见不等于可用：执行前用同一规则复核，
             // 中途失去的能力返回与目录过滤一致的错误码，而不是让底层接口给出含糊的失败。
             toolExecutor = AgentModelClient.ToolExecutor { call ->
@@ -354,6 +357,7 @@ internal object AgentModelClient {
             goalContinuation = goalContinuation.takeUnless { rewriteReply || compactOnly },
             backgroundWork = backgroundWork.takeUnless { rewriteReply || compactOnly },
             reviewSubagentBatch = reviewSubagentBatch,
+            canDelegateSubagents = { spendBudget?.canDelegate() != false },
             mapleDive = dive,
             logger = logger,
         )

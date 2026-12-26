@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="maple_economy_title">Save model credits</string>
+    <string name="maple_economy_summary">Limit a run to 12 model requests, with at most 6 shared by subagents. Use lower default reasoning where supported, retry less, and skip AI titles. This is not a spending cap.</string>
+    <string name="maple_economy_child_limit">The shared subagent request budget has been reached. Review existing results without delegating again.</string>
+    <string name="maple_economy_run_limit">Stopped at this run’s model request limit. Completed steps were preserved. Continue manually if needed.</string>
+</resources>

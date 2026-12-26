@@ -25,6 +25,7 @@ internal val SettingsHomeRows = listOf(
     "providers",
     "default_model",
     "thinking",
+    "economy_mode",
 )
 
 /** “关于”留在设置主页最后一行，版本号一眼可见。 */

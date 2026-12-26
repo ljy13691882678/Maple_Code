@@ -206,6 +206,7 @@ internal object RuntimeConfigRepository {
     suspend fun subagentRuntimeConfig(
         primaryConfig: AgentModelClient.ModelConfig,
         choice: SubagentModelChoice? = null,
+        economy: Boolean = false,
     ): AgentModelClient.ModelConfig {
         val settings = SettingsDataStore.subagentSettings()
         val candidates = if (choice != null || !settings.modelId.isNullOrBlank()) subagentModels() else emptyList()
@@ -229,6 +230,8 @@ internal object RuntimeConfigRepository {
                     else -> base.effectiveReasoningEffort
                 }
             }
+            economy -> io.github.mangi.eta.agent.model.provider.ModelSpendBudget.economyEffort(base.reasoningCapabilities)
+                ?: base.effectiveReasoningEffort
             resolvedSecondary != null -> base.effectiveReasoningEffort
             else -> primaryConfig.effectiveReasoningEffort
         }

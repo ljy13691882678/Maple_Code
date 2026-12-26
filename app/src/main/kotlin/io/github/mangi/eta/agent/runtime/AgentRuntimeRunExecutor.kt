@@ -19,6 +19,7 @@ import io.github.mangi.eta.agent.tool.chat.ConversationHistoryTool
 import io.github.mangi.eta.data.db.EtaDatabase
 import io.github.mangi.eta.data.lore.ContextExtensionsRepository
 import io.github.mangi.eta.agent.model.provider.AgentModelClient
+import io.github.mangi.eta.agent.model.provider.ModelSpendBudget
 import io.github.mangi.eta.agent.model.provider.NativeUltraEffort
 import io.github.mangi.eta.agent.model.provider.AgentModelExecutionException
 import io.github.mangi.eta.agent.model.provider.AgentModelFailure
@@ -493,8 +494,17 @@ internal class AgentRuntimeRunExecutor(
                 request.config.subagentTools &&
                     (currentPermissions().subagentTools || request.config.ultraMode)
             }
+            val spendBudget = ModelSpendBudget().takeIf { Prefs.isEnabled(Prefs.Keys.AGENT_ECONOMY_MODE) }
+            val effectiveConfig = request.config.let { config ->
+                val effort = if (spendBudget != null && !config.ultraMode &&
+                    config.effectiveReasoningEffort == io.github.mangi.eta.data.model.ReasoningEffort.DEFAULT)
+                    ModelSpendBudget.economyEffort(config.reasoningCapabilities) else null
+                if (effort == null) config else AgentRuntimePolicy.constrain(
+                    config.copy(reasoningEffort = effort, thinkingEnabled = effort.enablesReasoning), currentPermissions(),
+                )
+            }
             val resolveSubagentConfig: (io.github.mangi.eta.data.model.SubagentModelChoice?) -> AgentModelClient.ModelConfig = { choice ->
-                val raw = runBlocking { RuntimeConfigRepository.subagentRuntimeConfig(request.config, choice) }
+                val raw = runBlocking { RuntimeConfigRepository.subagentRuntimeConfig(effectiveConfig, choice, economy = spendBudget != null) }
                 AgentRuntimePolicy.constrain(raw, currentPermissions())
             }
             val subagentExecutor = SubagentExecutor(
@@ -507,6 +517,7 @@ internal class AgentRuntimeRunExecutor(
                     }
                 },
                 configProvider = resolveSubagentConfig,
+                spendBudget = spendBudget,
                 capabilitiesProvider = { AgentToolCapabilities.capture(appContext, mapleDive) },
                 baseToolExecutor = gatedExecutor,
                 skillContext = skillContext,
@@ -690,7 +701,8 @@ internal class AgentRuntimeRunExecutor(
                 }
             }
             val completedResponse = AgentModelClient.complete(
-                config = request.config,
+                config = effectiveConfig,
+                spendBudget = spendBudget,
                 sessionId = request.effectiveModelSessionId,
                 operationId = request.runId,
                 initialUserMessageId = uiPayload?.promptMessageId(request.runId) ?: "user-${request.runId}",

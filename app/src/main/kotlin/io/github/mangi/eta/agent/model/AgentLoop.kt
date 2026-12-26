@@ -33,6 +33,7 @@ import io.github.mangi.eta.agent.model.provider.AgentModelRetry
 import io.github.mangi.eta.agent.model.provider.AgentProviderClient
 import io.github.mangi.eta.agent.model.provider.AssistantBlockKind
 import io.github.mangi.eta.agent.model.provider.AssistantStopReason
+import io.github.mangi.eta.agent.model.provider.ModelSpendBudget
 import io.github.mangi.eta.agent.model.provider.ProviderEvent
 import io.github.mangi.eta.agent.model.provider.ProviderRequest
 import io.github.mangi.eta.agent.model.provider.ProviderRequestPurpose
@@ -85,6 +86,7 @@ internal class AgentLoop(
     /** 转到后台的子代理：结果在轮次边界送回模型；null 表示本次运行没有后台工作。 */
     private val backgroundWork: AgentBackgroundWork? = null,
     private val reviewSubagentBatch: ((List<AgentModelClient.ToolCall>) -> List<AgentModelClient.ToolCall>?)? = null,
+    private val canDelegateSubagents: () -> Boolean = { true },
     private val mapleDive: Boolean = false,
     private val logger: AgentLogger? = null,
 ) {
@@ -655,7 +657,7 @@ internal class AgentLoop(
             }
 
             publishTranscript()
-            if (purpose.allowsTools) context.compact(final = true)
+            if (purpose.allowsTools) context.compact(final = true, snapshotOnly = modelRetry.isEconomy)
             onEvent(AgentEvent.RunFinished(round = round, contentChars = content.length))
             return Result(
                 content = content,
@@ -884,6 +886,13 @@ internal class AgentLoop(
                 ) {
                     parallelBatch += resolvedCalls[index].getOrThrow().copy(round = round)
                     index += 1
+                }
+                if (!canDelegateSubagents()) {
+                    val limit = ModelSpendBudget.stopped(ModelSpendBudget.CHILD_LIMIT)
+                    outcomes += parallelBatch.map { call ->
+                        rejectedToolOutcome(round, call, limit.code, limit.message.orEmpty())
+                    }
+                    continue
                 }
                 val approved = if (reviewSubagentBatch == null) parallelBatch else reviewSubagentBatch.invoke(parallelBatch)
                 runController.throwIfCancelled()

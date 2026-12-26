@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="maple_economy_title">节省额度</string>
+    <string name="maple_economy_summary">单次运行最多发起 12 次模型请求，其中所有子代理共用最多 6 次。支持时降低默认思考强度，减少重试，不用 AI 生成标题。此限制不等同于金额上限。</string>
+    <string name="maple_economy_child_limit">子代理共享的模型请求额度已到上限。请使用已有结果继续，不要再次委派。</string>
+    <string name="maple_economy_run_limit">本次运行已达到模型请求上限，已完成的步骤已保留。如有需要，可手动继续。</string>
+</resources>

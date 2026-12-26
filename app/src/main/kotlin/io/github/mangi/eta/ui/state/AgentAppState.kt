@@ -3217,6 +3217,12 @@ internal class AgentAppState(
             }
             val finishedState = conversationsById[conversationId]
             if (finishedState != null && finishedState.queuedMessages.isNotEmpty()) {
+                if (result.errorCode == io.github.mangi.eta.agent.model.provider.ModelSpendBudget.RUN_LIMIT) {
+                    updateConversation(conversationId, AgentMessageQueueReducer.clearInterruptFlags(finishedState),
+                        updateTimestamp = false)
+                    persistConversations()
+                    return@launch
+                }
                 val stoppedByUser = explicitlyStoppedByUser || stoppedDuringSettlement ||
                     (!result.ok && isStoppedResultError(result.error))
                 val (afterPopState, nextQueued) = AgentMessageQueueReducer.pollNextToSendAfterRun(
@@ -3245,6 +3251,7 @@ internal class AgentAppState(
         val state = conversationsById[conversationId] ?: return
         // 消费首轮待生成标记，避免生成失败或关闭开关时在后续轮次反复触发改写。
         val pendingFallback = pendingAutoTitleFallbacks.remove(conversationId)
+        if (Prefs.isEnabled(Prefs.Keys.AGENT_ECONOMY_MODE)) return
         val users = state.messages.filterIsInstance<UserMessageUi>()
         val expectedFallback = pendingFallback ?: run {
             if (state.hasEarlierMessages ||

@@ -66,7 +66,7 @@ internal class AgentContextSession(
         )
     }
 
-    fun compact(force: Boolean = false, final: Boolean = false) {
+    fun compact(force: Boolean = false, final: Boolean = false, snapshotOnly: Boolean = false) {
         val before = inputTokens
         if (SignedToolContext.hasPendingResponse(messages)) {
             if (force) {
@@ -74,7 +74,7 @@ internal class AgentContextSession(
             }
             return
         }
-        if (!force && (!config.autoCompactionEnabled || contextWindow == null || before == null ||
+        if (!force && (snapshotOnly || !config.autoCompactionEnabled || contextWindow == null || before == null ||
                 before < contextWindow * TRIGGER_RATIO)
         ) {
             try {

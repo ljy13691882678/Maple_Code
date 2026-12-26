@@ -27,7 +27,7 @@ class SettingsCategoriesTest {
     fun everyPreviousEntryIsReachableExactlyOnce() {
         val rows = reachableRows()
         assertEquals(rows.size, rows.toSet().size)
-        assertEquals(previousRows.toSet() + setOf("conversation_groups", "plugins", "maple_dive"), rows.toSet())
+        assertEquals(previousRows.toSet() + setOf("conversation_groups", "plugins", "maple_dive", "economy_mode"), rows.toSet())
     }
 
     @Test

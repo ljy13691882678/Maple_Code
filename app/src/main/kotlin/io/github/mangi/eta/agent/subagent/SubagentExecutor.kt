@@ -6,6 +6,8 @@ import io.github.mangi.eta.agent.model.AgentBackgroundResult
 import io.github.mangi.eta.agent.model.AgentBackgroundWork
 import io.github.mangi.eta.agent.model.provider.AgentModelClient
 import io.github.mangi.eta.agent.model.provider.AgentModelExecutionException
+import io.github.mangi.eta.agent.model.provider.AgentModelFailure
+import io.github.mangi.eta.agent.model.provider.ModelSpendBudget
 import io.github.mangi.eta.agent.runtime.ipc.AgentEvent
 import io.github.mangi.eta.agent.runtime.AgentRunCancelledException
 import io.github.mangi.eta.agent.runtime.AgentRunController
@@ -39,6 +41,7 @@ internal class SubagentExecutor(
     private val executionContext: TerminalExecutionContext?,
     private val onProgress: (AgentEvent.SubagentProgress) -> Unit,
     private val nanoTime: () -> Long = System::nanoTime,
+    private val spendBudget: ModelSpendBudget? = null,
 ) : AgentBackgroundWork {
     private val stateLock = ReentrantLock()
     private val stateChanged = stateLock.newCondition()
@@ -343,6 +346,8 @@ internal class SubagentExecutor(
                 sessionId = "$conversationKey-$subagentId",
                 operationId = "${active.toolCallId}-$subagentId",
                 toolFilter = profile::filterTools,
+                spendBudget = spendBudget,
+                childBudget = true,
                 onEvent = { childEvent ->
                     val force = tracker.onChildEvent(childEvent)
                     active.publisher.publish(force = force)
@@ -402,7 +407,10 @@ internal class SubagentExecutor(
             AgentModelClient.ToolResult(
                 content = JSONObject()
                     .put("ok", false)
-                    .put("code", if (cancelled) "SUBAGENT_CANCELLED" else "SUBAGENT_FAILED")
+                    .put("code", if (cancelled) "SUBAGENT_CANCELLED" else
+                        (throwable.cause as? AgentModelFailure)?.code
+                            ?.takeIf { it == ModelSpendBudget.CHILD_LIMIT || it == ModelSpendBudget.RUN_LIMIT }
+                            ?: "SUBAGENT_FAILED")
                     .put("subagent_id", subagentId)
                     .put("subagent_type", profile.name)
                     .put("description", description)
