@@ -68,7 +68,8 @@ class AgentAppStateConversationTitleTest {
         EtaDatabase.closeForTests()
         context.deleteDatabase("eta.db")
         Prefs.initLocal(context)
-        Prefs.localAgentPreferences()?.edit()?.clear()?.commit()
+        Prefs.localAgentPreferences()?.edit()?.clear()
+            ?.putBoolean(Prefs.Keys.AGENT_ECONOMY_MODE, false)?.commit()
         SettingsDataStore.init(context)
         ProviderRepository.init(context)
         CharacterRepository.initialize(context)
@@ -95,6 +96,13 @@ class AgentAppStateConversationTitleTest {
     @Test
     fun completedChatRunStillGeneratesItsFirstTitle() {
         assertFirstRunTitle(isImageGeneration = false, expectedCalls = 1, expectedTitle = "生成的标题")
+    }
+
+    @Test
+    fun economyChatKeepsItsLocalPromptTitleWithoutAnExtraModelRequest() {
+        check(Prefs.localAgentPreferences()?.edit()?.remove(Prefs.Keys.AGENT_ECONOMY_MODE)?.commit() == true)
+        assertTrue(Prefs.isEnabled(Prefs.Keys.AGENT_ECONOMY_MODE))
+        assertFirstRunTitle(isImageGeneration = false, expectedCalls = 0, expectedTitle = "画一片枫叶")
     }
 
     @Test

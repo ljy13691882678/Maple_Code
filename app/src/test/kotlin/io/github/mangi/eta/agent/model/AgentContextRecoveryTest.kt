@@ -15,6 +15,7 @@ import io.github.mangi.eta.agent.model.provider.AgentModelFailure
 import io.github.mangi.eta.agent.model.provider.AgentModelRetry
 import io.github.mangi.eta.agent.model.provider.AgentProviderClient
 import io.github.mangi.eta.agent.model.provider.EndpointKind
+import io.github.mangi.eta.agent.model.provider.ModelSpendBudget
 import io.github.mangi.eta.agent.model.provider.ProviderCapabilities
 import io.github.mangi.eta.agent.model.provider.ProviderEvent
 import io.github.mangi.eta.agent.model.provider.ProviderRequest
@@ -72,6 +73,21 @@ class AgentContextRecoveryTest {
                 assertNull(completed.tokensAfter)
             } else assertNull(completed)
         }
+    }
+
+    @Test
+    fun economySkipsFinalPaidCompactionAndPreservesTheContextSnapshot() {
+        val calls = mutableListOf<ProviderRequestPurpose>()
+        val result = AgentModelClient.complete(config, "继续",
+            AgentModelClient.ToolExecutor { error("不应执行工具") },
+            history = history(), spendBudget = ModelSpendBudget(), provider = provider { request, emit ->
+                calls += request.purpose
+                emit(ProviderEvent.Usage(AgentTokenUsage(inputTokens = 850_000)))
+                response("完成")
+            })
+        assertEquals(listOf(ProviderRequestPurpose.CHAT), calls)
+        assertEquals("完成", result.content)
+        assertNotNull(result.contextSnapshot)
     }
 
     @Test
